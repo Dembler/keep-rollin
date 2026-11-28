@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 from jinja2 import Environment, PackageLoader, StrictUndefined, select_autoescape
 
+from src.domain.entities.notification_preferences import OVERDUE_ESCALATION_EVENT
+
 _HOST_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 _HTTPS_ORIGIN = re.compile(rf"https://{_HOST_LABEL}(?:\.{_HOST_LABEL})*")
 _ACCOUNT_RENTALS = "/account/rentals"
@@ -74,6 +76,12 @@ _NOTIFICATIONS = {
         "/admin/rentals",
         "Открыть список аренд",
     ),
+    OVERDUE_ESCALATION_EVENT: _Notification(
+        "Аренда всё ещё просрочена",
+        "Срок аренды истёк более суток назад. Проверьте её статус в панели администратора.",
+        "/admin/rentals",
+        "Открыть список аренд",
+    ),
     "ticket.created.admin": _Notification(
         "Новое обращение арендатора",
         "Арендатор сообщил, что возникла неполадка. Проверьте обращение в панели администратора.",
@@ -93,7 +101,8 @@ _NOTIFICATIONS = {
         "Открыть мои обращения",
     ),
 }
-EMAIL_EVENT_TYPES = frozenset(_NOTIFICATIONS)
+DELIVERABLE_EVENTS = frozenset(_NOTIFICATIONS)
+EMAIL_EVENT_TYPES = DELIVERABLE_EVENTS - {OVERDUE_ESCALATION_EVENT}
 _PASSWORD_RESET = _Notification(
     "Сброс пароля",  # noqa: RUF001
     "Ссылка для смены пароля действует один час. Если вы её не запрашивали, "

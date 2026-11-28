@@ -12,10 +12,12 @@ from pydantic import SecretStr, ValidationError
 from sqlalchemy import delete, insert, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from app.config import Settings
 from app.db import create_engine
 from app.models import Tenant, User
 from app.worker import Worker, WorkerSettings, create_app, job_connection, worker_session
 from src.infrastructure.postgres.models.idempotency_key_record import IdempotencyKeyRecord
+from tests.api.test_files_api import FakeUploadStorage
 
 DATABASE_URL = os.getenv("DATABASE_URL")
 requires_database = pytest.mark.skipif(not DATABASE_URL, reason="PostgreSQL is required")
@@ -74,6 +76,30 @@ def test_worker_requires_dedicated_dsn(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DATABASE_URL", "postgresql://unused")
     with pytest.raises(ValidationError, match="database_url"):
         WorkerSettings(_env_file=None)
+
+
+def test_worker_factory_uses_upload_buckets_without_api_auth_settings(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("APP_ENV", "production")
+    monkeypatch.delenv("JWT_SECRET", raising=False)
+    monkeypatch.setenv("S3_PUBLIC_BUCKET", "fixtures-public")
+    monkeypatch.setenv("S3_PRIVATE_BUCKET", "fixtures-private")
+    monkeypatch.setenv("S3_PUBLIC_BASE_URL", "https://fixtures.example.test")
+
+    def build(settings: Settings) -> FakeUploadStorage:
+        assert settings.s3_public_bucket == "fixtures-public"
+        assert settings.s3_private_bucket == "fixtures-private"
+        assert settings.s3_public_base_url == "https://fixtures.example.test"
+        return FakeUploadStorage()
+
+    monkeypatch.setattr("app.worker.build_upload_storage", build)
+    worker_settings = WorkerSettings(database_url=SecretStr("postgresql://unused"), _env_file=None)
+    app = create_app(worker_settings)
+    # The metrics registry is initialized from the scheduled job list.
+    response = TestClient(app).get("/metrics")
+    for name in ("orphan_upload_expiry", "verification_document_expiry", "storage_deletion"):
+        assert f'worker_job_runs_total{{job="{name}",outcome="success"}}' in response.text
 
 
 @requires_database

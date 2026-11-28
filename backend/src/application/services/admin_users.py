@@ -10,7 +10,6 @@ from src.application.services.audit import AuditWriter
 from src.application.services.auth import AuthService
 from src.application.services.password_executor import run_password_work
 from src.domain.entities.user_account import InvalidTokenError, UserAccount
-from src.domain.policies.password_policy import ensure_password_not_compromised
 from src.infrastructure.postgres.repositories.admin_user_repository import (
     AdminUserInfo,
     AdminUserRepository,
@@ -96,7 +95,7 @@ class AdminUserService:
     ) -> AdminUserInfo:
         await self._auth_service.ensure_step_up_available(user_id=actor.id)
         normalized = email.strip().lower()
-        ensure_password_not_compromised(password)
+        await self._auth_service.password_policy.check(password)
         password_hash = await run_password_work(
             lambda: self._password_hasher.hash(password),
             timeout_seconds=self._password_work_timeout_seconds,

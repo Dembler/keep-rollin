@@ -41,6 +41,8 @@ from app.logging import configure_logging
 from app.middleware import RequestContextMiddleware, TenantMiddleware
 from app.tenancy import DatabaseTenantResolver, TenantResolver
 from src.application.services.rate_limit import SlidingWindowRateLimiter
+from src.domain.policies.password_policy import LOCAL_PASSWORD_POLICY, PasswordPolicy
+from src.infrastructure.security.pwned_passwords import PwnedPasswords
 from src.infrastructure.security.secret_box import CodeHasher, SecretBox
 
 
@@ -89,6 +91,15 @@ def create_app(
     application.state.settings = resolved_settings
     application.state.tenant_resolver = tenant_resolver
     application.state.session_factory = session_factory
+    application.state.password_policy = (
+        PasswordPolicy(
+            PwnedPasswords(
+                timeout_seconds=resolved_settings.password_breach_timeout_seconds
+            ).contains
+        )
+        if resolved_settings.use_password_breach_check
+        else LOCAL_PASSWORD_POLICY
+    )
     security_secret = resolved_settings.security_key or resolved_settings.jwt_secret
     application.state.secret_box = SecretBox.from_settings(
         security_secret,

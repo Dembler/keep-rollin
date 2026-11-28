@@ -18,7 +18,7 @@ from pydantic import (
 from src.application.dtos.battery_stock_dto import BatteryType
 from src.application.dtos.lot_dto import LotDTO, RentalUnit
 from src.domain.entities.lot import LotStatus
-from src.domain.value_objects.limits import MAX_DATABASE_INTEGER
+from src.domain.value_objects.limits import MAX_DATABASE_INT32, MAX_DATABASE_INTEGER
 from src.domain.value_objects.price import PriceTier
 
 MAX_LOT_NAME_LENGTH = 120
@@ -158,7 +158,7 @@ class LotStatusRequest(BaseModel):
 
 
 class UpdateLotRequest(LotPhotoInput):
-    version: int = Field(strict=True, ge=1)
+    version: int = Field(strict=True, ge=1, le=MAX_DATABASE_INT32)
     name: LotName | None = None
     category_id: UUID | None = None
     description: str | None = None

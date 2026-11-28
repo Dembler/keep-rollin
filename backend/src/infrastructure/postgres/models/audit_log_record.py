@@ -35,6 +35,7 @@ AUDIT_ACTIONS = (
     "lot.unblocked",
     "lot.status_changed",
     "verification.decided",
+    "verification.documents_purged",
     "rental.booked",
     "rental.cancelled",
     "battery_stock.created",

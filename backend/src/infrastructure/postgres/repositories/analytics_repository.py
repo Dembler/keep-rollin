@@ -16,7 +16,6 @@ from src.application.dtos.analytics_dto import (
 from src.application.dtos.verification_dto import AdminUserRef
 from src.domain.value_objects.time_range import TimeRange
 
-# Keep the predicate and range expression aligned with the partial GiST index.
 _REVENUE_STATUSES = "('active', 'overdue', 'completed')"
 _RENTAL_RANGE = "tstzrange(r.start_time, r.end_time, '[)')"
 _IN_PERIOD = "r.start_time >= :starts AND r.start_time < :ends"
@@ -38,40 +37,209 @@ def _scoped_lots(filter_lot: bool, filter_category: bool) -> str:
     """
 
 
-def _report_rows(filter_lot: bool, filter_category: bool) -> str:
+def _day_metrics(filter_lot: bool, filter_category: bool, *, use_months: bool = False) -> str:
     lot_filter = "AND r.lot_id = :lot_id" if filter_lot else ""
     category_filter = "AND r.lot_id IN (SELECT id FROM scoped_lots)" if filter_category else ""
-    return f"""
-    SELECT r.lot_id, r.start_time, LEAST(r.end_time, :ends) AS end_time, r.status,
-           r.price_minor, true AS incurred
-    FROM rental r
-    WHERE r.tenant_id = :tenant_id {lot_filter} {category_filter} AND {_IN_PERIOD}
-
-    UNION ALL
-
-    SELECT r.lot_id, r.start_time, LEAST(r.end_time, :ends), r.status,
-           0 AS price_minor, false AS incurred
-    FROM rental r
-    WHERE r.tenant_id = :tenant_id {lot_filter} {category_filter} AND r.start_time < :starts
-      AND r.status IN {_REVENUE_STATUSES}
-      AND {_RENTAL_RANGE} && tstzrange(:starts, :ends, '[)')
+    monthly_span = (
+        """
+        month_span AS (
+            SELECT CASE WHEN first_day = date_trunc('month', first_day::timestamp)::date
+                        THEN first_day
+                        ELSE (date_trunc('month', first_day::timestamp)
+                              + interval '1 month')::date END AS first_month,
+                   date_trunc('month', (last_day + 1)::timestamp)::date AS next_month
+            FROM full_span
+        ),
     """
+        if use_months
+        else ""
+    )
+    full_ranges = (
+        """
+        SELECT first_day AS lo, LEAST(last_day + 1, first_month) AS hi
+        FROM full_span CROSS JOIN month_span
+        UNION ALL
+        SELECT GREATEST(first_day, next_month, first_month), last_day + 1
+        FROM full_span CROSS JOIN month_span
+    """
+        if use_months
+        else "SELECT first_day AS lo, last_day + 1 AS hi FROM full_span"
+    )
+    months = (
+        f"""
+        UNION ALL
+        SELECT r.lot_id, r.day, r.revenue_minor, r.rentals_count, r.cancelled_count,
+               r.overdue_count, r.occupied_us
+        FROM analytics_rental_month r
+        CROSS JOIN month_span m
+        WHERE r.tenant_id = :tenant_id {lot_filter} {category_filter}
+          AND r.day >= m.first_month AND r.day < m.next_month
+    """
+        if use_months
+        else ""
+    )
+    # Daily fleet totals can aggregate the stored rows directly. Combine those
+    # compact totals with the source-row edge results after applying lot status.
+    fleet_daily = not (use_months or filter_lot or filter_category)
+    daily_group = "" if use_months else "JOIN scoped_lots l ON l.id = r.lot_id"
+    daily_fields = (
+        "r.lot_id, r.day, r.revenue_minor, r.rentals_count, r.cancelled_count, "
+        "r.overdue_count, r.occupied_us"
+        if use_months
+        else "r.day, SUM(r.revenue_minor) AS revenue_minor, "
+        "SUM(r.rentals_count) AS rentals_count, SUM(r.cancelled_count) AS cancelled_count, "
+        "SUM(r.occupied_us) FILTER (WHERE l.status != 'archived') AS occupied_us"
+    )
+    daily_finishing = "" if use_months else "GROUP BY r.day"
+    full_source = f"""
+        SELECT {daily_fields}
+        FROM analytics_rental_day r
+        {daily_group}
+        CROSS JOIN complete_day_ranges span
+        WHERE r.tenant_id = :tenant_id {lot_filter} {category_filter}
+          AND r.day >= span.lo AND r.day < span.hi
+        {daily_finishing}
+        {months}
+    """
+    if fleet_daily:
+        full_source = """
+            archived_usage AS MATERIALIZED (
+                SELECT r.day, SUM(r.occupied_us) AS occupied_us
+                FROM scoped_lots l
+                CROSS JOIN complete_day_ranges span
+                CROSS JOIN LATERAL (
+                    SELECT r.day, r.occupied_us
+                    FROM analytics_rental_day r
+                    WHERE r.tenant_id = :tenant_id AND r.lot_id = l.id
+                      AND r.day >= span.lo AND r.day < span.hi
+                    OFFSET 0
+                ) r
+                WHERE l.status = 'archived'
+                GROUP BY r.day
+            ),
+            full_metrics AS (
+                SELECT f.day, f.revenue_minor, f.rentals_count, f.cancelled_count,
+                       f.occupied_us - COALESCE(a.occupied_us, 0) AS occupied_us
+                FROM analytics_fleet_day f
+                LEFT JOIN archived_usage a ON a.day = f.day
+                CROSS JOIN complete_day_ranges span
+                WHERE f.tenant_id = :tenant_id AND f.day >= span.lo AND f.day < span.hi
+            )
+        """
+    else:
+        full_source = f"full_metrics AS ({full_source})"
+    # Split on the tenant's real local midnight boundaries. Union occupied
+    # ranges per lot within the clipped days, so overlapping rentals count once.
+    return f"""
+        settings AS (
+            SELECT timezone AS tz FROM tenant WHERE id = :tenant_id
+        ),
+        local_dates AS (
+            SELECT s.tz, first_day + step AS day
+            FROM (
+                SELECT tz, LEAST(start_date, end_date) - 1 AS first_day,
+                       GREATEST(start_date, end_date) + 1 AS last_day
+                FROM (
+                    SELECT tz, timezone(tz, CAST(:starts AS timestamptz))::date AS start_date,
+                           timezone(tz, CAST(:ends AS timestamptz)
+                               - interval '1 microsecond')::date AS end_date
+                    FROM settings
+                ) bounds
+            ) s
+            CROSS JOIN LATERAL generate_series(0, last_day - first_day) AS step
+        ),
+        calendar AS MATERIALIZED (
+            SELECT day, tz, analytics_day_start(tz, day) AS midnight,
+                   analytics_day_start(tz, day + 1) AS next_midnight
+            FROM local_dates
+        ),
+        calendar_shape AS (
+            SELECT COALESCE(BOOL_OR(
+                midnight <> timezone(tz, day::timestamp)
+                AND midnight < :ends AND :starts < timezone(tz, day::timestamp)
+            ), false) AS repeated_midnight
+            FROM calendar
+        ),
+        days AS MATERIALIZED (
+            SELECT day, tz, GREATEST(:starts, midnight) AS starts,
+                   LEAST(:ends, next_midnight) AS ends,
+                   NOT repeated_midnight AND :starts <= midnight AND next_midnight <= :ends
+                       AS complete
+            FROM calendar CROSS JOIN calendar_shape
+            WHERE GREATEST(:starts, midnight) < LEAST(:ends, next_midnight)
+        ),
+        full_span AS (
+            SELECT MIN(day) AS first_day, MAX(day) AS last_day FROM days WHERE complete
+        ),
+        {monthly_span}
+        complete_day_ranges AS ({full_ranges}),
+        partial_days AS MATERIALIZED (
+            SELECT day, starts, ends FROM days WHERE NOT complete
+        ),
+        partial_usage AS (
+            SELECT d.day, r.lot_id,
+                   range_agg(tstzrange(GREATEST(d.starts, r.start_time),
+                                       LEAST(d.ends, r.end_time), '[)')) AS occupied
+            FROM partial_days d
+            CROSS JOIN LATERAL (
+                SELECT r.lot_id, r.start_time, r.end_time
+                FROM rental r
+                WHERE r.tenant_id = :tenant_id {lot_filter} {category_filter}
+                  AND r.status IN {_REVENUE_STATUSES}
+                  AND {_RENTAL_RANGE} && tstzrange(d.starts, d.ends, '[)')
+                  AND r.start_time < d.ends
+                  AND r.end_time > d.starts
+                OFFSET 0
+            ) r
+            GROUP BY d.day, r.lot_id
+        ),
+        partial_finance AS (
+            SELECT r.day, r.lot_id,
+                   COALESCE(SUM(r.price_minor) FILTER (
+                       WHERE r.status IN {_REVENUE_STATUSES}
+                   ), 0) AS revenue_minor,
+                   COUNT(*) AS rentals_count,
+                   COUNT(*) FILTER (WHERE r.status = 'cancelled') AS cancelled_count,
+                   COUNT(*) FILTER (WHERE r.status = 'overdue') AS overdue_count
+            FROM (
+                SELECT d.day, r.lot_id, r.price_minor, r.status
+                FROM partial_days d CROSS JOIN calendar_shape
+                CROSS JOIN LATERAL (
+                    SELECT r.lot_id, r.price_minor, r.status
+                    FROM rental r
+                    WHERE r.tenant_id = :tenant_id {lot_filter} {category_filter}
+                      AND r.start_time >= d.starts AND r.start_time < d.ends
+                    OFFSET 0
+                ) r
+                WHERE NOT repeated_midnight
 
+                UNION ALL
 
-# Earlier completions can overlap subsequent rentals. Union each lot's clipped
-# rental periods before adding their lengths to the fleet's occupied time.
-_OCCUPIED_RANGES = f"""
-    range_agg(tstzrange(GREATEST(:starts, r.start_time), r.end_time, '[)'))
-        FILTER (WHERE r.status IN {_REVENUE_STATUSES}) AS occupied
-"""
-_FINANCIAL_COLUMNS = f"""
-    COALESCE(SUM(r.price_minor) FILTER (
-        WHERE r.incurred AND r.status IN {_REVENUE_STATUSES}
-    ), 0) AS revenue_minor,
-    COUNT(*) FILTER (WHERE r.incurred) AS rentals_count,
-    COUNT(*) FILTER (WHERE r.incurred AND r.status = 'cancelled') AS cancelled_count,
-    COUNT(*) FILTER (WHERE r.incurred AND r.status = 'overdue') AS overdue_count
-"""
+                SELECT timezone(s.tz, r.start_time)::date AS day,
+                       r.lot_id, r.price_minor, r.status
+                FROM rental r
+                CROSS JOIN settings s
+                WHERE r.tenant_id = :tenant_id {lot_filter} {category_filter}
+                  AND {_IN_PERIOD}
+                  AND (SELECT repeated_midnight FROM calendar_shape)
+            ) r
+            GROUP BY r.day, r.lot_id
+        ),
+        {full_source},
+        clipped_metrics AS (
+            SELECT lot_id, day, COALESCE(f.revenue_minor, 0) AS revenue_minor,
+                   COALESCE(f.rentals_count, 0) AS rentals_count,
+                   COALESCE(f.cancelled_count, 0) AS cancelled_count,
+                   COALESCE(f.overdue_count, 0) AS overdue_count,
+                   COALESCE((
+                       SELECT (EXTRACT(EPOCH FROM SUM(
+                           upper(segment) - lower(segment)
+                       )) * 1000000)::bigint
+                       FROM unnest(u.occupied) AS segment
+                   ), 0) AS occupied_us
+            FROM partial_finance f FULL JOIN partial_usage u USING (day, lot_id)
+        )
+    """
 
 
 def _totals_query(
@@ -110,11 +278,13 @@ def _totals_query(
     ordering = "ORDER BY revenue_minor DESC, label, key" if group_by is not None else ""
     return text(f"""
         WITH scoped_lots AS ({_scoped_lots(filter_lot, filter_category)}),
-        report_rows AS ({_report_rows(filter_lot, filter_category)}),
+        {_day_metrics(filter_lot, filter_category, use_months=True)},
         totals AS (
-            SELECT r.lot_id, {_FINANCIAL_COLUMNS}, {_OCCUPIED_RANGES}
-            FROM report_rows r
-            GROUP BY r.lot_id
+            SELECT lot_id, SUM(revenue_minor) AS revenue_minor, SUM(rentals_count) AS rentals_count,
+                   SUM(cancelled_count) AS cancelled_count, SUM(overdue_count) AS overdue_count,
+                   SUM(occupied_us) / 1000000 AS occupied_seconds
+            FROM (TABLE full_metrics UNION ALL TABLE clipped_metrics) parts
+            GROUP BY lot_id
         ),
         lot_metrics AS (
             SELECT l.id, l.name, l.category_id, l.status,
@@ -122,14 +292,10 @@ def _totals_query(
                    COALESCE(t.rentals_count, 0) AS rentals_count,
                    COALESCE(t.cancelled_count, 0) AS cancelled_count,
                    COALESCE(t.overdue_count, 0) AS overdue_count,
-                   COALESCE(u.seconds, 0) AS occupied_seconds
+                   CASE WHEN l.status != 'archived' THEN COALESCE(t.occupied_seconds, 0)
+                        ELSE 0 END AS occupied_seconds
             FROM scoped_lots l
             LEFT JOIN totals t ON t.lot_id = l.id
-            LEFT JOIN LATERAL (
-                SELECT EXTRACT(EPOCH FROM SUM(upper(segment) - lower(segment))) AS seconds
-                FROM unnest(t.occupied) AS segment
-                WHERE l.status != 'archived'
-            ) u ON true
         ),
         metrics AS ({metrics})
         SELECT *, {_UTILIZATION}
@@ -139,94 +305,40 @@ def _totals_query(
 
 
 def _daily_query(*, filter_lot: bool, filter_category: bool = False) -> TextClause:
-    # At a repeated midnight PostgreSQL resolves the civil time to its later fold.
-    # Test the previous day's offset too, then use the earliest valid midnight.
     return text(f"""
         WITH scoped_lots AS ({_scoped_lots(filter_lot, filter_category)}),
-        settings AS (
-            SELECT timezone AS tz FROM tenant WHERE id = :tenant_id
-        ),
-        midnights AS (
-            SELECT s.tz, local_midnight,
-                   timezone(s.tz, local_midnight) AS midnight,
-                   timezone(s.tz, local_midnight - interval '1 day') + interval '24 hours'
-                       AS previous_offset_midnight
-            FROM settings s
-            CROSS JOIN LATERAL generate_series(
-                timezone(s.tz, CAST(:starts AS timestamptz))::date::timestamp,
-                timezone(s.tz, CAST(:ends AS timestamptz) - interval '1 microsecond')::date
-                    + interval '1 day',
-                interval '1 day'
-            ) AS local_midnight
-        ),
-        day_starts AS (
-            SELECT local_midnight::date AS day,
-                   CASE WHEN timezone(tz, previous_offset_midnight) = local_midnight
-                        THEN LEAST(midnight, previous_offset_midnight)
-                        ELSE midnight END AS midnight
-            FROM midnights
-        ),
-        day_bounds AS (
-            SELECT day, midnight, LEAD(midnight) OVER (ORDER BY day) AS next_midnight
-            FROM day_starts
-        ),
-        days AS (
-            SELECT day, GREATEST(:starts, midnight) AS starts, LEAST(:ends, next_midnight) AS ends
-            FROM day_bounds
-            WHERE next_midnight IS NOT NULL
-        ),
-        report_rows AS ({_report_rows(filter_lot, filter_category)}),
-        financial AS (
-            SELECT timezone(s.tz, r.start_time)::date AS day, {_FINANCIAL_COLUMNS}
-            FROM report_rows r
-            CROSS JOIN settings s
-            WHERE r.incurred
-            GROUP BY 1
-        ),
+        {_day_metrics(filter_lot, filter_category)},
         fleet AS (
             SELECT COUNT(*) AS lots FROM scoped_lots WHERE status != 'archived'
         ),
-        coverage AS (
-            SELECT r.lot_id, {_OCCUPIED_RANGES}
-            FROM report_rows r
-            WHERE r.status IN {_REVENUE_STATUSES}
-            GROUP BY r.lot_id
+        totals AS (
+            SELECT day, revenue_minor, rentals_count, cancelled_count,
+                   occupied_us / 1000000 AS occupied_seconds
+            FROM full_metrics
+
+            UNION ALL
+
+            SELECT m.day, SUM(m.revenue_minor),
+                   SUM(m.rentals_count) AS rentals_count, SUM(m.cancelled_count) AS cancelled_count,
+                   SUM(m.occupied_us) FILTER (WHERE l.status != 'archived') / 1000000
+            FROM clipped_metrics m JOIN scoped_lots l ON l.id = m.lot_id
+            GROUP BY m.day
         ),
-        occupied_ranges AS (
-            SELECT lower(segment) AS starts, upper(segment) AS ends, COUNT(*) AS lots
-            FROM coverage u
-            JOIN scoped_lots l ON l.id = u.lot_id AND l.status != 'archived'
-            CROSS JOIN LATERAL unnest(u.occupied) AS segment
-            GROUP BY 1, 2
-        ),
-        segments AS (
-            SELECT u.*, timezone(s.tz, u.starts)::date AS first_day,
-                   timezone(s.tz, u.ends - interval '1 microsecond')::date AS last_day
-            FROM occupied_ranges u
-            CROSS JOIN settings s
-        ),
-        usage AS (
-            SELECT d.day, EXTRACT(EPOCH FROM SUM(
-                (LEAST(d.ends, u.ends) - GREATEST(d.starts, u.starts)) * u.lots
-            )) AS seconds
-            FROM segments u
-            CROSS JOIN LATERAL generate_series(0, u.last_day - u.first_day) AS shift
-            JOIN days d ON d.day = u.first_day + shift
-            WHERE d.starts < u.ends AND u.starts < d.ends AND d.starts < d.ends
-            GROUP BY d.day
+        report_days AS (
+            SELECT day, EXTRACT(EPOCH FROM ends - starts) AS seconds FROM days
+            UNION ALL
+            SELECT day, 0 FROM totals t WHERE NOT EXISTS (SELECT FROM days d WHERE d.day = t.day)
         ),
         metrics AS (
             SELECT d.day AS key, d.day AS label,
-                   COALESCE(f.revenue_minor, 0) AS revenue_minor,
-                   COALESCE(f.rentals_count, 0) AS rentals_count,
-                   COALESCE(f.cancelled_count, 0) AS cancelled_count,
-                   COALESCE(u.seconds, 0) AS occupied_seconds,
-                   fleet.lots * EXTRACT(EPOCH FROM d.ends - d.starts) AS available_seconds
-            FROM days d
+                   COALESCE(t.revenue_minor, 0) AS revenue_minor,
+                   COALESCE(t.rentals_count, 0) AS rentals_count,
+                   COALESCE(t.cancelled_count, 0) AS cancelled_count,
+                   COALESCE(t.occupied_seconds, 0) AS occupied_seconds,
+                   fleet.lots * d.seconds AS available_seconds
+            FROM report_days d
             CROSS JOIN fleet
-            LEFT JOIN financial f ON f.day = d.day
-            LEFT JOIN usage u ON u.day = d.day
-            WHERE d.starts < d.ends
+            LEFT JOIN totals t ON t.day = d.day
         )
         SELECT *, {_UTILIZATION}
         FROM metrics
@@ -241,6 +353,25 @@ def _bucket(row: RowMapping) -> AnalyticsBucket:
         revenue_minor=int(row.revenue_minor),
         rentals_count=int(row.rentals_count),
         cancelled_count=int(row.cancelled_count),
+        utilization_pct=float(row.utilization_pct),
+    )
+
+
+def _summary(row: RowMapping, period: TimeRange) -> AnalyticsSummary:
+    revenue = int(row.revenue_minor)
+    rentals = int(row.rentals_count)
+    cancelled = int(row.cancelled_count)
+    non_cancelled = rentals - cancelled
+    # Keep the entire minor-unit calculation exact even above the float precision limit.
+    average = (2 * revenue + non_cancelled) // (2 * non_cancelled) if non_cancelled else 0
+    return AnalyticsSummary(
+        period_from=period.start,
+        period_to=period.end,
+        revenue_minor=revenue,
+        rentals_count=rentals,
+        cancelled_count=cancelled,
+        overdue_count=int(row.overdue_count),
+        avg_rental_minor=average,
         utilization_pct=float(row.utilization_pct),
     )
 
@@ -273,23 +404,37 @@ class AnalyticsRepository:
             ),
             self._params(period, lot_id, category_id),
         )
-        row = result.mappings().one()
-        revenue = int(row.revenue_minor)
-        rentals = int(row.rentals_count)
-        cancelled = int(row.cancelled_count)
-        non_cancelled = rentals - cancelled
-        # Keep the entire minor-unit calculation exact even above the float precision limit.
-        average = (2 * revenue + non_cancelled) // (2 * non_cancelled) if non_cancelled else 0
-        return AnalyticsSummary(
-            period_from=period.start,
-            period_to=period.end,
-            revenue_minor=revenue,
-            rentals_count=rentals,
-            cancelled_count=cancelled,
-            overdue_count=int(row.overdue_count),
-            avg_rental_minor=average,
-            utilization_pct=float(row.utilization_pct),
+        return _summary(result.mappings().one(), period)
+
+    async def compare(
+        self, period: TimeRange, previous: TimeRange, *, category_id: UUID | None = None
+    ) -> tuple[AnalyticsSummary, AnalyticsSummary]:
+        if period == previous:
+            summary = await self.summary(period, category_id=category_id)
+            return summary, summary
+        current_query = _totals_query(
+            None, filter_lot=False, filter_category=category_id is not None
         )
+        previous_query = current_query.text.replace(":starts", ":prev_start").replace(
+            ":ends", ":prev_end"
+        )
+        # Evaluate both windows in one statement so they use the same rental/catalog snapshot.
+        result = await self._session.execute(
+            text(f"""
+                SELECT 0 AS period_index, current_window.*
+                FROM ({current_query.text}) current_window
+                UNION ALL
+                SELECT 1 AS period_index, prior_window.* FROM ({previous_query}) prior_window
+                ORDER BY period_index
+            """),
+            {
+                **self._params(period, category_id=category_id),
+                "prev_start": previous.start,
+                "prev_end": previous.end,
+            },
+        )
+        current_row, previous_row = result.mappings().all()
+        return _summary(current_row, period), _summary(previous_row, previous)
 
     async def buckets(
         self,

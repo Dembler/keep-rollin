@@ -1,0 +1,95 @@
+# Extend the default rules with exact synthetic test fixtures from repository history.
+# New tokens and new files have no exclusions.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/auth_helpers.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/auth_helpers\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_admin_calendar_api.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_admin_calendar_api\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_admin_categories_api.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_admin_categories_api\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_admin_settings_api.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_admin_settings_api\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_admin_users_api.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_admin_users_api\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_auth_api.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_auth_api\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$", "^\\s*secret=\"other\\-secret\\-keep\\-rollin\\-0123456789abcdef\",\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_auth_hardening_api.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_auth_hardening_api\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_cli.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_cli\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/api/test_offers_api.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/api/test_offers_api\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/infrastructure/test_push_routing.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/infrastructure/test_push_routing\\.py$"]
+regexes = ["^\\s*TEST_SECURITY_KEY\\ =\\ \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"\\s*$", "^\\s*auth=\"AAECAwQFBgcICQoLDA0ODw\",\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/infrastructure/test_rental_reminders.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/infrastructure/test_rental_reminders\\.py$"]
+regexes = ["^\\s*DEMO_KEY\\ =\\ \"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8\"\\s*$", "^\\s*auth=\"AAECAwQFBgcICQoLDA0ODw\",\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/test_auth_config.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/test_auth_config\\.py$"]
+regexes = ["^\\s*JWT_SECRET\\ =\\ \"test\\-secret\\-keep\\-rollin\\-0123456789abcdef\"\\s*$"]
+
+[[allowlists]]
+description = "Synthetic fixture in backend/tests/unit/test_security_primitives.py"
+condition = "AND"
+regexTarget = "line"
+paths = ["^backend/tests/unit/test_security_primitives\\.py$"]
+regexes = ["^\\s*secret\\ =\\ \"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\"\\s*$"]

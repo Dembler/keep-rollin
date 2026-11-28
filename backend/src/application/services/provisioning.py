@@ -15,8 +15,9 @@ from app.models import Tenant, User
 from src.application.dtos.auth_dto import LoginRequest
 from src.domain.exceptions import CatalogDomainError
 from src.domain.policies.password_policy import (
+    LOCAL_PASSWORD_POLICY,
     PasswordCompromisedError,
-    ensure_password_not_compromised,
+    PasswordPolicy,
 )
 from src.domain.value_objects.slug import Slug
 from src.infrastructure.postgres.models.audit_log_record import AuditLogRecord
@@ -52,10 +53,12 @@ class ProvisionTenantService:
         *,
         secret_box: SecretBox,
         password_hasher: Argon2PasswordHasher | None = None,
+        password_policy: PasswordPolicy = LOCAL_PASSWORD_POLICY,
     ) -> None:
         self._session = session
         self._secret_box = secret_box
         self._hasher = password_hasher or Argon2PasswordHasher()
+        self._password_policy = password_policy
 
     async def provision(
         self,
@@ -140,7 +143,7 @@ class ProvisionTenantService:
         tenant_id = uuid4()
         if password is not None:
             try:
-                ensure_password_not_compromised(raw_password)
+                await self._password_policy.check(raw_password)
             except PasswordCompromisedError as exc:
                 raise ProvisioningError("owner password is compromised") from exc
         password_hash = self._hasher.hash(raw_password)

@@ -15,11 +15,14 @@ from src.application.services.outbox import OutboxConsumer
 from src.application.services.provisioning import DOMAIN_LABEL
 from src.domain.entities.notification_preferences import email_allowed
 from src.domain.entities.outbox_message import OutboxMessage
-from src.infrastructure.email import EMAIL_EVENT_TYPES, NotificationEmailRenderer, SmtpEmailSender
-from src.infrastructure.email.renderer import PASSWORD_RESET_EVENT
+from src.infrastructure.email import NotificationEmailRenderer, SmtpEmailSender
+from src.infrastructure.email.renderer import DELIVERABLE_EVENTS, PASSWORD_RESET_EVENT
 from src.infrastructure.email.smtp import SmtpDeliveryError
 from src.infrastructure.postgres.models.password_reset_token_record import PasswordResetTokenRecord
 from src.infrastructure.postgres.repositories.outbox_repository import OutboxRepository
+from src.infrastructure.postgres.repositories.rental_escalation_repository import (
+    RentalEscalationRepository,
+)
 from src.infrastructure.postgres.repositories.rental_reminder_repository import (
     RentalReminderRepository,
 )
@@ -134,6 +137,8 @@ class EmailOutboxHandler:
                 rendered = self._renderer.render(message.event_type, tenant_origin=tenant_origin)
                 if not await RentalReminderRepository(self._session).can_deliver(message):
                     return
+                if not await RentalEscalationRepository(self._session).can_deliver(message):
+                    return
             await self._sender.send(recipient=email, email=rendered, message_id=message.id)
             self.sent = True
         except SmtpDeliveryError:
@@ -170,7 +175,7 @@ def create_email_job(
     if settings.host is None:
         return None
     assert settings.from_address is not None
-    event_types = EMAIL_EVENT_TYPES
+    event_types = DELIVERABLE_EVENTS
     reset_secret_box = None
     if settings.security_key is not None:
         event_types = event_types | {PASSWORD_RESET_EVENT}

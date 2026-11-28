@@ -1,3 +1,4 @@
+import asyncio
 import os
 from collections.abc import AsyncIterator
 from contextlib import aclosing
@@ -6,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import delete, update
+from sqlalchemy import delete, text, update
 from sqlalchemy.dialects.postgresql import Range
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -48,7 +49,7 @@ async def add_rental(
     price: int,
     starts: int,
     ends: int,
-) -> None:
+) -> UUID:
     rental_id, occupancy_id = uuid4(), uuid4()
     start_time, end_time = START + timedelta(hours=starts), START + timedelta(hours=ends)
     session.add(
@@ -79,6 +80,7 @@ async def add_rental(
             cancellation_deadline=start_time - timedelta(days=1),
         )
     )
+    return rental_id
 
 
 @pytest.fixture
@@ -290,3 +292,137 @@ async def test_day_includes_the_first_fold_of_repeated_midnight(seeded: Seed) ->
         assert [(b.key, b.revenue_minor, b.utilization_pct) for b in buckets] == [
             ("2026-11-01", 100, 50.0)
         ]
+
+
+async def test_partial_report_across_reversed_local_dates(seeded: Seed) -> None:
+    period = TimeRange(
+        datetime(2009, 11, 1, 2, 30, tzinfo=UTC), datetime(2009, 11, 1, 2, 45, tzinfo=UTC)
+    )
+    starts = (period.start - START) // timedelta(hours=1)
+    async with seeded.sessions.begin() as session:
+        await session.execute(
+            update(Tenant).where(Tenant.id == seeded.tenant_id).values(timezone="America/St_Johns")
+        )
+        rental_id = await add_rental(
+            session,
+            tenant_id=seeded.tenant_id,
+            lot_id=seeded.first_lot,
+            renter_id=seeded.renter_id,
+            status="completed",
+            price=101,
+            starts=starts,
+            ends=starts + 2,
+        )
+        await session.flush()
+        await session.execute(
+            update(RentalRecord).where(RentalRecord.id == rental_id).values(start_time=period.start)
+        )
+    async with seeded.sessions.begin() as session:
+        configure_session(session, tenant_id=seeded.tenant_id, database_role="keep_rollin_app")
+        repository = AnalyticsRepository(session)
+        summary = await repository.summary(period, lot_id=seeded.first_lot)
+        assert (summary.rentals_count, summary.revenue_minor, summary.utilization_pct) == (
+            1,
+            101,
+            100.0,
+        )
+        assert sum(row.revenue_minor for row in await repository.buckets(period, "day")) == 101
+
+
+async def test_aggregates_refresh_atomically_on_rental_and_catalog_changes(seeded: Seed) -> None:
+    month = TimeRange(datetime(2026, 3, 1, tzinfo=UTC), datetime(2026, 4, 1, tzinfo=UTC))
+    starts = 0
+    async with seeded.sessions.begin() as first:
+        configure_session(first, tenant_id=seeded.tenant_id, database_role="keep_rollin_app")
+        initial = await AnalyticsRepository(first).summary(month)
+        loan_one = await add_rental(
+            first,
+            tenant_id=seeded.tenant_id,
+            lot_id=seeded.first_lot,
+            renter_id=seeded.renter_id,
+            status="completed",
+            price=10,
+            starts=starts,
+            ends=starts + 2,
+        )
+        await first.flush()
+
+        async def write_concurrently() -> None:
+            async with seeded.sessions.begin() as second:
+                configure_session(
+                    second, tenant_id=seeded.tenant_id, database_role="keep_rollin_app"
+                )
+                await add_rental(
+                    second,
+                    tenant_id=seeded.tenant_id,
+                    lot_id=seeded.first_lot,
+                    renter_id=seeded.renter_id,
+                    status="completed",
+                    price=20,
+                    starts=starts,
+                    ends=starts + 3,
+                )
+                await second.flush()
+
+        second_write = asyncio.create_task(write_concurrently())
+        try:
+            async with seeded.sessions.begin() as reader:
+                configure_session(
+                    reader, tenant_id=seeded.tenant_id, database_role="keep_rollin_app"
+                )
+                assert await AnalyticsRepository(reader).summary(month) == initial
+        finally:
+            await first.commit()
+            await asyncio.wait_for(second_write, timeout=10)
+
+    async with seeded.sessions.begin() as session:
+        configure_session(session, tenant_id=seeded.tenant_id, database_role="keep_rollin_app")
+        repository = AnalyticsRepository(session)
+        after = await repository.summary(month)
+        assert (after.rentals_count, after.revenue_minor) == (
+            initial.rentals_count + 2,
+            initial.revenue_minor + 30,
+        )
+        await session.execute(
+            update(RentalRecord).where(RentalRecord.id == loan_one).values(status="cancelled")
+        )
+        assert (await repository.summary(month)).revenue_minor == initial.revenue_minor + 20
+        await session.execute(
+            update(LotRecord)
+            .where(LotRecord.id == seeded.first_lot)
+            .values(
+                category_id=seeded.empty_category_id,
+                status="archived",
+            )
+        )
+        filtered = await repository.summary(month, category_id=seeded.empty_category_id)
+        assert filtered.rentals_count > 0
+        assert filtered.utilization_pct == 0
+
+    async with seeded.sessions.begin() as session:
+        await session.execute(delete(RentalRecord).where(RentalRecord.id == loan_one))
+        await session.execute(
+            update(Tenant).where(Tenant.id == seeded.tenant_id).values(timezone="UTC")
+        )
+
+    async with seeded.sessions.begin() as session:
+        configure_session(session, tenant_id=seeded.tenant_id, database_role="keep_rollin_app")
+        repository = AnalyticsRepository(session)
+        after = await repository.summary(month)
+        assert (after.rentals_count, after.revenue_minor) == (
+            initial.rentals_count + 1,
+            initial.revenue_minor + 20,
+        )
+        assert after.revenue_minor == sum(
+            row.revenue_minor for row in await repository.buckets(month, "day")
+        )
+        archived = await repository.buckets(month, "day", category_id=seeded.empty_category_id)
+        fleet = await repository.buckets(month, "day")
+        assert all(row.utilization_pct == 0 for row in archived)
+        march_29 = next(row for row in fleet if row.key == "2026-03-29")
+        assert (march_29.revenue_minor, march_29.utilization_pct) == (1020, 0.0)
+        for table in ("analytics_rental_day", "analytics_rental_month", "analytics_fleet_day"):
+            tenant_ids = (
+                await session.scalars(text(f"SELECT DISTINCT tenant_id FROM {table}"))
+            ).all()
+            assert tenant_ids == [seeded.tenant_id]

@@ -19,14 +19,18 @@ from src.domain.entities.notification_preferences import (
     applicable_events,
     email_allowed,
     locked_events,
+    preference_event,
     push_enabled,
 )
 from src.domain.entities.outbox_message import OutboxMessage
-from src.infrastructure.email.renderer import EMAIL_EVENT_TYPES, push_content
+from src.infrastructure.email.renderer import DELIVERABLE_EVENTS, push_content
 from src.infrastructure.postgres.models.tenant_settings_record import TenantSettingsRecord
 from src.infrastructure.postgres.repositories.outbox_repository import OutboxRepository
 from src.infrastructure.postgres.repositories.push_subscription_repository import (
     PushSubscriptionRepository,
+)
+from src.infrastructure.postgres.repositories.rental_escalation_repository import (
+    RentalEscalationRepository,
 )
 from src.infrastructure.postgres.repositories.rental_reminder_repository import (
     RentalReminderRepository,
@@ -118,7 +122,7 @@ async def recipient_settings(
             )
         )
     ).one_or_none()
-    if row is None or message.event_type not in applicable_events(row.role):
+    if row is None or preference_event(message.event_type) not in applicable_events(row.role):
         return None
     return row.role, row.notification_preferences
 
@@ -135,9 +139,11 @@ class NotificationRouter:
             return
         if not await RentalReminderRepository(self._session).can_deliver(message):
             return
+        if not await RentalEscalationRepository(self._session).can_deliver(message):
+            return
         role, preferences = recipient
         event = message.event_type
-        critical = event in locked_events(role)
+        critical = preference_event(event) in locked_events(role)
         use_push = critical or push_enabled(preferences)
 
         # Persist both channel decisions before any network delivery. The unique
@@ -172,8 +178,10 @@ class PushOutboxHandler:
             return
         if not await RentalReminderRepository(self._session).can_deliver(message):
             return
+        if not await RentalEscalationRepository(self._session).can_deliver(message):
+            return
         role, preferences = recipient
-        critical = message.event_type in locked_events(role)
+        critical = preference_event(message.event_type) in locked_events(role)
         if critical or push_enabled(preferences):
             result = await self._send(message, message.user_id)
             if result == "expired":
@@ -230,6 +238,8 @@ class PushOutboxHandler:
         for subscription in subscriptions:
             if not await RentalReminderRepository(self._session).can_deliver(message):
                 return "expired"
+            if not await RentalEscalationRepository(self._session).can_deliver(message):
+                return "expired"
             result = await self._sender.send(
                 endpoint=subscription.endpoint,
                 p256dh=subscription.p256dh,
@@ -278,7 +288,7 @@ def create_push_jobs(
         metrics.labels(label)
 
     async def route(session: AsyncSession, now: datetime, batch_size: int, trace_id: str) -> int:
-        outbox = OutboxRepository(session, event_types=EMAIL_EVENT_TYPES, route="unrouted")
+        outbox = OutboxRepository(session, event_types=DELIVERABLE_EVENTS, route="unrouted")
         result = await OutboxConsumer(outbox).process_once(
             NotificationRouter(session, outbox, now),
             now=now,
@@ -289,7 +299,7 @@ def create_push_jobs(
         return result.claimed
 
     async def send(session: AsyncSession, now: datetime, batch_size: int, trace_id: str) -> int:
-        outbox = OutboxRepository(session, event_types=EMAIL_EVENT_TYPES, route="push")
+        outbox = OutboxRepository(session, event_types=DELIVERABLE_EVENTS, route="push")
         handler = PushOutboxHandler(session, outbox, sender, secret_box, now)
         try:
             result = await OutboxConsumer(outbox).process_once(

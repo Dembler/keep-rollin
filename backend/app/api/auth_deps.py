@@ -20,6 +20,7 @@ from src.domain.entities.user_account import (
     TokenExpiredError,
     UserAccount,
 )
+from src.domain.policies.password_policy import PasswordPolicy
 from src.infrastructure.postgres.repositories.auth_repository import AuthRepository
 from src.infrastructure.postgres.repositories.outbox_repository import OutboxRepository
 from src.infrastructure.security.password_hasher import Argon2PasswordHasher
@@ -66,6 +67,7 @@ def get_auth_service(
         issuer=settings.app_name,
         outbox=OutboxWriter(OutboxRepository(session)),
         password_reset_ttl_seconds=settings.password_reset_ttl_seconds,
+        password_policy=cast(PasswordPolicy, request.app.state.password_policy),
     )
 
 

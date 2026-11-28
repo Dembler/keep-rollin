@@ -1,14 +1,15 @@
 """Password policy checks applied before a password is hashed."""
 
+from collections.abc import Awaitable, Callable
+
 from src.domain.exceptions import CatalogDomainError
 
 
 class PasswordCompromisedError(CatalogDomainError):
-    """The supplied password appears in the bundled compromised-password list."""
+    """The supplied password appears in a compromised-password list."""
 
 
 # MVP breach list: high-frequency passwords from public credential dumps.
-# A full HIBP k-anonymity integration is tracked as a follow-up task.
 COMPROMISED_PASSWORDS: frozenset[str] = frozenset(
     {
         "12345678",
@@ -93,3 +94,19 @@ def ensure_password_not_compromised(password: str) -> None:
     """Reject passwords present in the bundled compromised-password list."""
     if password.strip().casefold() in COMPROMISED_PASSWORDS:
         raise PasswordCompromisedError("password is compromised")
+
+
+class PasswordPolicy:
+    def __init__(
+        self,
+        breach_lookup: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> None:
+        self._breach_lookup = breach_lookup
+
+    async def check(self, password: str) -> None:
+        ensure_password_not_compromised(password)
+        if self._breach_lookup is not None and await self._breach_lookup(password):
+            raise PasswordCompromisedError("password is compromised")
+
+
+LOCAL_PASSWORD_POLICY = PasswordPolicy()

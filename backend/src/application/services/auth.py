@@ -22,7 +22,7 @@ from src.domain.entities.user_account import (
     UserAccount,
     UserRole,
 )
-from src.domain.policies.password_policy import ensure_password_not_compromised
+from src.domain.policies.password_policy import LOCAL_PASSWORD_POLICY, PasswordPolicy
 from src.infrastructure.security.mfa_codes import (
     generate_recovery_codes,
     normalize_recovery_code,
@@ -177,6 +177,7 @@ class AuthService:
         issuer: str = "Keep Rollin",
         outbox: OutboxWriter | None = None,
         password_reset_ttl_seconds: int = PASSWORD_RESET_TTL_SECONDS,
+        password_policy: PasswordPolicy = LOCAL_PASSWORD_POLICY,
     ) -> None:
         self._repository = repository
         self._password_hasher = password_hasher
@@ -189,6 +190,7 @@ class AuthService:
         self._issuer = issuer
         self._outbox = outbox
         self._password_reset_ttl_seconds = password_reset_ttl_seconds
+        self.password_policy = password_policy
 
     async def register(
         self,
@@ -201,7 +203,7 @@ class AuthService:
         ip: str | None = None,
     ) -> IssuedTokens:
         normalized = email.strip().lower()
-        ensure_password_not_compromised(password)
+        await self.password_policy.check(password)
         password_hash = await run_password_work(
             lambda: self._password_hasher.hash(password),
             timeout_seconds=self._password_work_timeout_seconds,
@@ -531,15 +533,17 @@ class AuthService:
             )
 
     async def reset_password(self, *, token: str, password: str) -> None:
-        ensure_password_not_compromised(password)
         reset = await self._repository.get_password_reset(hash_reset_token(token))
         now = datetime.now(UTC)
         if reset is None or reset.consumed_at is not None or reset.expires_at <= now:
             raise InvalidPasswordResetError("Password reset token is invalid")
+        await self._repository.commit()
+        await self.password_policy.check(password)
         user = await self._repository.get_by_id_for_update(reset.user_id)
         if user is None or not user.is_active:
             raise InvalidPasswordResetError("Password reset token is invalid")
         reset = await self._repository.get_password_reset_for_update(hash_reset_token(token))
+        now = datetime.now(UTC)
         if reset is None or reset.consumed_at is not None or reset.expires_at <= now:
             raise InvalidPasswordResetError("Password reset token is invalid")
         password_hash = await run_password_work(

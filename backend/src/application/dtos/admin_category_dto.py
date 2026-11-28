@@ -5,6 +5,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from src.domain.entities.category import Category
 from src.domain.entities.characteristic import Characteristic
+from src.domain.value_objects.limits import MAX_DATABASE_INT32
 
 CharacteristicType = Literal["number", "text", "select"]
 
@@ -98,7 +99,7 @@ class UpdateCategoryRequest(BaseModel):
     )
     description: str | None = None
     is_archived: bool | None = None
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=MAX_DATABASE_INT32)
 
     @field_validator("name", "slug", "description")
     @classmethod
@@ -177,7 +178,7 @@ class CharacteristicDefinitionInput(BaseModel):
 class UpdateCharacteristicsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=MAX_DATABASE_INT32)
     items: list[CharacteristicDefinitionInput] = Field(min_length=1, max_length=100)
 
     @model_validator(mode="after")

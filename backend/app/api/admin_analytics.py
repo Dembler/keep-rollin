@@ -166,12 +166,7 @@ async def analytics_compare(
         to_field="compare_to",
         normalize_to_utc=True,
     )
-    current = await repository.summary(period, category_id=category_id)
-    previous = (
-        current
-        if previous_period == period
-        else await repository.summary(previous_period, category_id=category_id)
-    )
+    current, previous = await repository.compare(period, previous_period, category_id=category_id)
     return AnalyticsComparison(
         current=current,
         previous=previous,

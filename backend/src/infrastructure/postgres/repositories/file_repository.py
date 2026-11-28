@@ -1,8 +1,9 @@
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import delete, exists, func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import load_only
 from sqlalchemy.sql.elements import ColumnElement
 
 from src.infrastructure.postgres.models.file_record import AttachmentRecord, FileRecord
@@ -95,17 +96,29 @@ class FileRepository:
 
     @staticmethod
     def _unattached_before(cutoff: datetime) -> tuple[ColumnElement[bool], ColumnElement[bool]]:
-        attached = exists().where(
-            AttachmentRecord.tenant_id == FileRecord.tenant_id,
-            AttachmentRecord.file_id == FileRecord.id,
+        attached = (
+            select(AttachmentRecord.file_id)
+            .where(
+                AttachmentRecord.tenant_id == FileRecord.tenant_id,
+                AttachmentRecord.file_id == FileRecord.id,
+            )
+            .exists()
         )
-        verification_document = exists().where(
-            VerificationDocumentRecord.tenant_id == FileRecord.tenant_id,
-            VerificationDocumentRecord.file_id == FileRecord.id,
+        verification_document = (
+            select(VerificationDocumentRecord.file_id)
+            .where(
+                VerificationDocumentRecord.tenant_id == FileRecord.tenant_id,
+                VerificationDocumentRecord.file_id == FileRecord.id,
+            )
+            .exists()
         )
-        ticket_attachment = exists().where(
-            TicketAttachmentRecord.tenant_id == FileRecord.tenant_id,
-            TicketAttachmentRecord.file_id == FileRecord.id,
+        ticket_attachment = (
+            select(TicketAttachmentRecord.file_id)
+            .where(
+                TicketAttachmentRecord.tenant_id == FileRecord.tenant_id,
+                TicketAttachmentRecord.file_id == FileRecord.id,
+            )
+            .exists()
         )
         return (
             FileRecord.created_at < cutoff,
@@ -121,11 +134,33 @@ class FileRepository:
             or 0
         )
 
-    async def lock_orphans(self, cutoff: datetime, *, limit: int) -> list[FileRecord]:
+    async def lock_orphans(
+        self,
+        cutoff: datetime,
+        *,
+        limit: int,
+        tenant_id: UUID | None = None,
+        unclaimed_only: bool = False,
+    ) -> list[FileRecord]:
         cutoff_filter, unattached = self._unattached_before(cutoff)
+        filters = [cutoff_filter, unattached]
+        if tenant_id is not None:
+            filters.append(FileRecord.tenant_id == tenant_id)
+        if unclaimed_only:
+            filters.append(FileRecord.is_purging.is_(False))
+        statement = select(FileRecord)
+        if tenant_id is not None:
+            statement = statement.options(
+                load_only(
+                    FileRecord.id,
+                    FileRecord.purpose,
+                    FileRecord.object_key,
+                    FileRecord.is_ready,
+                    FileRecord.is_purging,
+                )
+            )
         rows = await self._session.scalars(
-            select(FileRecord)
-            .where(cutoff_filter, unattached)
+            statement.where(*filters)
             .order_by(FileRecord.created_at, FileRecord.id)
             .limit(limit)
             .with_for_update(skip_locked=True)

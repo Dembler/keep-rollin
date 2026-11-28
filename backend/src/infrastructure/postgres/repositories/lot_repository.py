@@ -36,22 +36,29 @@ _DECIMAL_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?
 _MAX_CATALOG_NUMBER = Decimal("1e308")
 
 
-def public_lot_query(*, single_lot: bool = False) -> Select[LotRecord]:
+def public_lot_query() -> Select[LotRecord]:
     return (
         select(LotRecord)
-        .join(CategoryRecord, CategoryRecord.id == LotRecord.category_id)
+        .join(
+            CategoryRecord,
+            and_(
+                CategoryRecord.tenant_id == LotRecord.tenant_id,
+                CategoryRecord.id == LotRecord.category_id,
+            ),
+        )
         .join(Tenant, Tenant.id == LotRecord.tenant_id)
         .where(
             LotRecord.status == "active",
             CategoryRecord.is_archived.is_(False),
             Tenant.currency.op("~")("^[A-Z]{3}$"),
-            _structurally_valid_lot(single_lot=single_lot),
+            _structurally_valid_lot(),
         )
     )
 
 
 def bookable_lot() -> ColumnElement[bool]:
     return exists().where(
+        LotVariantRecord.tenant_id == LotRecord.tenant_id,
         LotVariantRecord.lot_id == LotRecord.id,
         LotVariantRecord.is_active.is_(True),
     )
@@ -73,22 +80,14 @@ def _numeric_filter_value(value: str) -> str | None:
     return str(number) if number else "0"
 
 
-def _structurally_valid_lot(*, single_lot: bool) -> ColumnElement[bool]:
-    has_variants = exists().where(LotVariantRecord.lot_id == LotRecord.id)
-    # On a slug lookup, prevent PostgreSQL from expanding tier validation into
-    # anti-joins across every visible lot. Keep the listing plan unchanged.
-    tier_offset = " OFFSET 0" if single_lot else ""
-    has_empty_variant = (
-        select(LotVariantRecord.id)
-        .where(
-            LotVariantRecord.lot_id == LotRecord.id,
-            ~exists().where(LotPriceTierRecord.variant_id == LotVariantRecord.id),
-        )
-        .offset(0 if single_lot else None)
-        .exists()
-    )
-    has_positive_battery = exists().where(
+def _structurally_valid_lot() -> ColumnElement[bool]:
+    same_lot = and_(
+        LotVariantRecord.tenant_id == LotRecord.tenant_id,
         LotVariantRecord.lot_id == LotRecord.id,
+    )
+    has_variants = select(LotVariantRecord.id).where(same_lot).offset(0).exists()
+    has_positive_battery = exists().where(
+        same_lot,
         LotVariantRecord.battery_count > 0,
     )
     battery_type_ok = ~has_positive_battery | (
@@ -106,19 +105,24 @@ def _structurally_valid_lot(*, single_lot: bool) -> ColumnElement[bool]:
         ("lot.allowed_durations = ARRAY(SELECT DISTINCT unnest(lot.allowed_durations) ORDER BY 1)"),
         "lot.allowed_durations <@ ARRAY(SELECT generate_series(1, 365))",
         "lot.version > 0",
-        (
-            "NOT EXISTS (SELECT 1 FROM lot_variant v WHERE v.lot_id = lot.id "
-            "AND (SELECT MIN(t.min_units) FROM lot_price_tier t "
-            "WHERE t.variant_id = v.id) IS DISTINCT FROM "
-            "lot.allowed_durations[array_lower(lot.allowed_durations, 1)])"
-        ),
-        (
-            "NOT EXISTS (SELECT 1 FROM lot_variant v "
-            "JOIN lot_price_tier a ON a.variant_id = v.id "
-            "JOIN lot_price_tier b ON b.variant_id = v.id AND a.min_units < b.min_units "
-            "WHERE v.lot_id = lot.id "
-            f"AND a.price_per_unit_minor < b.price_per_unit_minor{tier_offset})"
-        ),
+        # Consecutive tiers suffice to detect any price increase. Scan each
+        # variant's tiers once, and keep PostgreSQL from flattening the lot
+        # check into an anti-join over all visible variants.
+        """NOT EXISTS (
+            SELECT 1 FROM lot_variant v
+            WHERE v.tenant_id = lot.tenant_id AND v.lot_id = lot.id
+            AND NOT (
+                SELECT MIN(t.min_units) IS NOT DISTINCT FROM lot.allowed_durations[1]
+                       AND COUNT(*) > 0 AND NOT COALESCE(BOOL_OR(t.price_increased), false)
+                FROM (
+                    SELECT min_units, price_per_unit_minor >
+                           LAG(price_per_unit_minor) OVER (ORDER BY min_units) AS price_increased
+                    FROM lot_price_tier
+                    WHERE tenant_id = v.tenant_id AND variant_id = v.id
+                ) t
+            )
+            OFFSET 0
+        )""",
         (
             "NOT EXISTS (SELECT 1 FROM jsonb_each(CASE "
             "WHEN jsonb_typeof(lot.characteristics) = 'object' "
@@ -144,7 +148,6 @@ def _structurally_valid_lot(*, single_lot: bool) -> ColumnElement[bool]:
     ]
     return and_(
         has_variants,
-        ~has_empty_variant,
         battery_type_ok,
         *(cast(ColumnElement[bool], text(predicate)) for predicate in domain_predicates),
     )
@@ -187,10 +190,18 @@ class LotRepository(ILotRepository):
         if filters.sort == "name_asc":
             order.insert(0, LotRecord.name.asc())
         elif filters.sort in ("price_asc", "price_desc"):
-            price = (
+            variant_price = (
                 select(func.min(LotPriceTierRecord.price_per_unit_minor))
-                .join(LotVariantRecord, LotVariantRecord.id == LotPriceTierRecord.variant_id)
                 .where(
+                    LotPriceTierRecord.tenant_id == LotVariantRecord.tenant_id,
+                    LotPriceTierRecord.variant_id == LotVariantRecord.id,
+                )
+                .scalar_subquery()
+            )
+            price = (
+                select(func.min(variant_price))
+                .where(
+                    LotVariantRecord.tenant_id == LotRecord.tenant_id,
                     LotVariantRecord.lot_id == LotRecord.id,
                     LotVariantRecord.is_active.is_(True),
                 )
@@ -278,7 +289,7 @@ class LotRepository(ILotRepository):
 
     async def get_active_by_slug(self, slug: Slug) -> Lot | None:
         statement = (
-            public_lot_query(single_lot=True)
+            public_lot_query()
             .where(LotRecord.slug == slug.value)
             .options(selectinload(LotRecord.variants).selectinload(LotVariantRecord.price_tiers))
         )

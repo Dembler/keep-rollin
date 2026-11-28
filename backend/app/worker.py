@@ -21,17 +21,30 @@ from sentry_sdk import Client
 from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
+from app.config import Settings
 from app.db import configure_session, create_engine
 from app.logging import configure_logging
 from app.models import Tenant
 from app.notification_email_job import SmtpSettings, create_email_job
 from app.notification_push_job import PushSettings, create_push_jobs
-from app.worker_jobs import JOBS, Job
+from app.worker_jobs import JOBS, Job, create_retention_jobs
+from src.application.services.uploads import UploadStorage
+from src.infrastructure.storage.s3 import build_upload_storage
 
 logger = logging.getLogger("app.worker")
 WORKER_ROLE = "keep_rollin_worker"
 LOCK = text("SELECT pg_try_advisory_lock(hashtextextended(:key, 0))")
 UNLOCK = text("SELECT pg_advisory_unlock(hashtextextended(:key, 0))")
+
+
+class WorkerStorageSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+
+    s3_endpoint_url: str | None = None
+    s3_region: str = "us-east-1"
+    s3_public_bucket: str | None = None
+    s3_private_bucket: str | None = None
+    s3_public_base_url: str | None = None
 
 
 class WorkerSettings(BaseSettings):
@@ -76,7 +89,9 @@ def worker_session(connection: AsyncConnection, tenant_id: UUID | None = None) -
 
 
 class Worker:
-    def __init__(self, engine: AsyncEngine, settings: WorkerSettings) -> None:
+    def __init__(
+        self, engine: AsyncEngine, settings: WorkerSettings, *, storage: UploadStorage | None = None
+    ) -> None:
         self.engine = engine
         self.batch_size = settings.batch_size
         self.interval_seconds = settings.interval_seconds
@@ -85,6 +100,8 @@ class Worker:
         self.running: set[asyncio.Task[None]] = set()
         self.registry = CollectorRegistry()
         self.jobs = dict(JOBS)
+        if storage is not None:
+            self.jobs.update(create_retention_jobs(storage))
         self.jobs.update(create_push_jobs(settings.push, registry=self.registry))
         email_job = create_email_job(
             settings.smtp, registry=self.registry, push_routing_enabled=settings.push.enabled
@@ -244,7 +261,15 @@ class Worker:
 def create_app(settings: WorkerSettings | None = None) -> FastAPI:
     settings = settings if settings is not None else WorkerSettings()
     configure_logging("app.worker")
-    worker = Worker(create_engine(settings.database_url.get_secret_value()), settings)
+    storage_settings = WorkerStorageSettings()
+    storage = (
+        build_upload_storage(Settings.model_construct(**storage_settings.model_dump()))
+        if storage_settings.s3_public_bucket or storage_settings.s3_private_bucket
+        else None
+    )
+    worker = Worker(
+        create_engine(settings.database_url.get_secret_value()), settings, storage=storage
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:

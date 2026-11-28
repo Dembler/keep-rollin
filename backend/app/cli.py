@@ -16,9 +16,11 @@ from src.application.services.provisioning import (
     ProvisionTenantService,
 )
 from src.application.services.uploads import StorageUnavailableError
+from src.domain.policies.password_policy import LOCAL_PASSWORD_POLICY, PasswordPolicy
 from src.infrastructure.postgres.models.audit_log_record import AuditLogRecord
 from src.infrastructure.postgres.repositories.audit_repository import AuditRepository
 from src.infrastructure.postgres.repositories.file_repository import FileRepository
+from src.infrastructure.security.pwned_passwords import PwnedPasswords
 from src.infrastructure.security.secret_box import SecretBox
 from src.infrastructure.storage.s3 import build_upload_storage
 
@@ -56,11 +58,19 @@ async def _provision_tenant(args: argparse.Namespace) -> int:
             raise SystemExit("owner password on stdin is empty")
     engine = create_engine(dsn)
     factory = create_session_factory(engine)
+    policy = (
+        PasswordPolicy(
+            PwnedPasswords(timeout_seconds=settings.password_breach_timeout_seconds).contains
+        )
+        if settings.use_password_breach_check
+        else LOCAL_PASSWORD_POLICY
+    )
     try:
         async with factory() as session:
             result = await ProvisionTenantService(
                 session,
                 secret_box=_secret_box(settings),
+                password_policy=policy,
             ).provision(
                 name=args.name,
                 slug=args.slug,

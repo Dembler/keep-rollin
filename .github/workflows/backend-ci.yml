@@ -4,11 +4,13 @@ on:
   push:
     paths:
       - 'backend/**'
+      - 'contract/openapi.json'
       - '.github/workflows/backend-ci.yml'
       - 'Makefile'
   pull_request:
     paths:
       - 'backend/**'
+      - 'contract/openapi.json'
       - '.github/workflows/backend-ci.yml'
       - 'Makefile'
   workflow_dispatch:
@@ -86,6 +88,18 @@ jobs:
       - name: Mypy
         working-directory: backend
         run: uv run --locked mypy app src tests
+
+      - name: Python security lint
+        working-directory: backend
+        run: uvx --from bandit==1.9.4 bandit -r app src -ll -iii
+
+      - name: Audit locked production dependencies
+        working-directory: backend
+        run: |
+          uv export --locked --no-dev --no-default-groups --no-hashes --no-emit-project \
+            --output-file "$RUNNER_TEMP/keep-rollin-requirements.txt"
+          uvx --from pip-audit==2.10.1 pip-audit --no-deps --disable-pip \
+            -r "$RUNNER_TEMP/keep-rollin-requirements.txt"
 
       - name: Pytest with coverage
         working-directory: backend

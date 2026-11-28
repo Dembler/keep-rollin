@@ -226,46 +226,44 @@ def _reject_role(connection: Connection, message: str) -> None:
     raise ValueError(message)
 
 
+VALIDATE_TENANT_CONTEXT = text("""
+    SELECT
+        db_role.rolsuper OR db_role.rolbypassrls AS unsafe,
+        EXISTS (
+            SELECT 1 FROM pg_class
+            WHERE relname IN ('tenant', 'user') AND relowner = db_role.oid
+        ) AS owns_tables,
+        row_security_active('tenant') AND row_security_active('user') AS rls_active,
+        set_config('app.tenant_id', :tenant_id, true)
+    FROM pg_roles AS db_role
+    WHERE db_role.rolname = current_user
+""")
+
+
 @event.listens_for(Session, "after_begin")
 def apply_session_context(
     session: Session,
     transaction: SessionTransaction,
     connection: Connection,
 ) -> None:
+    tenant_id = str(session.info.get("tenant_id") or "")
     role = session.info.get("db_role")
     if role:
         role_text = str(role)
         if not ROLE_RE.fullmatch(role_text):
             raise ValueError("invalid database role")
         connection.exec_driver_sql(f'SET LOCAL ROLE "{role_text}"')
-        unsafe = connection.execute(
-            text("SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user")
-        ).scalar_one()
-        if unsafe:
+        context = connection.execute(VALIDATE_TENANT_CONTEXT, {"tenant_id": tenant_id}).one()
+        if context.unsafe:
             _reject_role(connection, "database role must not be SUPERUSER or BYPASSRLS")
-        owns_tables = connection.execute(
-            text(
-                "SELECT count(*) FROM pg_class "
-                "WHERE relname IN ('tenant', 'user') "
-                "AND relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)"
-            )
-        ).scalar_one()
-        if owns_tables:
+        if context.owns_tables:
             _reject_role(connection, "database role must not own tenant or user tables")
-        rls_active = connection.execute(
-            text("SELECT row_security_active('tenant') AND row_security_active('user')")
-        ).scalar_one()
-        if not rls_active:
+        if not context.rls_active:
             _reject_role(connection, "RLS is not active for database role")
-
-    tenant_id: Any = session.info.get("tenant_id")
-    if tenant_id:
-        connection.execute(
-            text("SELECT set_config('app.tenant_id', :tenant_id, true)"),
-            {"tenant_id": str(tenant_id)},
-        )
     else:
-        connection.execute(text("SELECT set_config('app.tenant_id', '', true)"))
+        connection.execute(
+            text("SELECT set_config('app.tenant_id', :tenant_id, true)"), {"tenant_id": tenant_id}
+        )
 
 
 async def engine_ready(engine: AsyncEngine | None, timeout_seconds: float) -> bool:

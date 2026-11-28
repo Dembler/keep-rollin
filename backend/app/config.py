@@ -38,6 +38,8 @@ class Settings(BaseSettings):
     access_ttl_seconds: int = Field(default=900, ge=60, le=3600)
     refresh_ttl_days: int = Field(default=30, ge=1, le=90)
     password_work_timeout_seconds: float = Field(default=5.0, gt=0, le=60)
+    password_breach_check: bool | None = None
+    password_breach_timeout_seconds: float = Field(default=1.5, gt=0, le=5)
     refresh_cookie_name: str = "__Host-rt"
     refresh_cookie_secure: bool = True
     security_key: str | None = Field(default=None, min_length=32, repr=False, exclude=True)
@@ -53,6 +55,12 @@ class Settings(BaseSettings):
     s3_private_bucket: str | None = Field(default=None, repr=False, exclude=True)
     s3_public_base_url: str | None = Field(default=None, repr=False, exclude=True)
     s3_presign_ttl_seconds: int = Field(default=300, ge=1, le=900)
+
+    @property
+    def use_password_breach_check(self) -> bool:
+        if self.password_breach_check is not None:
+            return self.password_breach_check
+        return self.app_env == "production"
 
     @model_validator(mode="after")
     def validate_auth_settings(self) -> "Settings":

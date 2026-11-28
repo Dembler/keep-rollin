@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from src.application.repositories.i_admin_settings_repository import AdminSettingsState
 from src.domain.entities.tenant_profile import TenantPolicies
+from src.domain.value_objects.limits import MAX_DATABASE_INT32
 
 COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
@@ -55,7 +56,7 @@ class UpdateSettingsRequest(BaseModel):
     timezone: str | None = None
     currency: str | None = Field(default=None, pattern=CURRENCY_RE.pattern)
     policies: SettingsPoliciesPatch | None = None
-    version: int = Field(ge=1)
+    version: int = Field(ge=1, le=MAX_DATABASE_INT32)
 
     @field_validator("logo_url")
     @classmethod
@@ -76,7 +77,7 @@ class UpdateSettingsRequest(BaseModel):
             return None
         try:
             ZoneInfo(value)
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, OSError) as exc:
             raise ValueError("timezone must be a valid IANA name") from exc
         return value
 

@@ -14,7 +14,7 @@ from uuid import UUID, uuid4
 
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import delete, text
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
 from app.db import configure_session, create_engine, create_session_factory
@@ -162,6 +162,14 @@ async def measure_queries(
         ("category buckets", _totals_query("category", filter_lot=False), {}),
         ("lot summary", _totals_query(None, filter_lot=True), {"lot_id": lot_id}),
         (
+            "partial annual window summary",
+            _totals_query(None, filter_lot=False),
+            {
+                "starts": PERIOD.start - timedelta(seconds=1),
+                "ends": PERIOD.end - timedelta(seconds=1),
+            },
+        ),
+        (
             "short window summary",
             _totals_query(None, filter_lot=False),
             {"ends": PERIOD.start + timedelta(days=7)},
@@ -175,6 +183,35 @@ async def measure_queries(
         print(f"EXPLAIN {name}: {lines[-1]}", flush=True)
     if plan_path is not None:
         await asyncio.to_thread(plan_path.write_text, "\n\n".join(plans) + "\n", encoding="utf-8")
+
+
+async def verify_refresh(
+    sessions: async_sessionmaker[AsyncSession], tenant_id: UUID, lot_id: UUID
+) -> None:
+    async with sessions.begin() as reader:
+        configure_session(reader, tenant_id=tenant_id, database_role="keep_rollin_app")
+        repository = AnalyticsRepository(reader)
+        before = await repository.summary(PERIOD)
+        started = perf_counter()
+        async with sessions.begin() as writer:
+            configure_session(writer, tenant_id=tenant_id, database_role="keep_rollin_worker")
+            updated = await writer.scalar(
+                text("""
+                    UPDATE rental SET status = 'overdue' WHERE id = (
+                        SELECT id FROM rental
+                        WHERE tenant_id = :tenant AND lot_id = :lot AND status = 'active'
+                        ORDER BY start_time LIMIT 1
+                    )
+                    RETURNING id
+                """),
+                {"tenant": tenant_id, "lot": lot_id},
+            )
+            assert updated is not None
+        refresh_ms = (perf_counter() - started) * 1000
+        after = await repository.summary(PERIOD)
+        assert after.overdue_count == before.overdue_count + 1
+        assert after.revenue_minor == before.revenue_minor
+        print(f"Worker status update and aggregate refresh: {refresh_ms:.2f} ms", flush=True)
 
 
 async def measure_http(
@@ -219,6 +256,7 @@ async def measure_http(
                 lambda: request("revenue", group_by="day", category_id=str(category_id)),
             ),
             await measure("HTTP utilization/day", lambda: request("utilization", group_by="day")),
+            await measure("HTTP utilization/lot", lambda: request("utilization")),
             await measure("HTTP lot details", lambda: request(f"lots/{lot_id}")),
             await measure(
                 "HTTP compare (two full-year periods)",
@@ -259,7 +297,10 @@ async def main(*, queries_only: bool, plan_path: Path | None) -> None:
         async with engine.connect() as connection:
             # Make the visibility map representative of the mostly historical report rows.
             await connection.execution_options(isolation_level="AUTOCOMMIT")
-            await connection.exec_driver_sql("VACUUM (ANALYZE) rental, lot, category")
+            await connection.exec_driver_sql(
+                "VACUUM (ANALYZE) rental, lot, category, analytics_rental_day, "
+                "analytics_rental_month, analytics_fleet_day"
+            )
         print(
             f"PostgreSQL {version}; {RENTAL_COUNT} rentals over {LOTS} lots, {CATEGORIES} "
             f"categories and a 365-day window. {SAMPLES} samples after {WARMUP} warm-ups.",
@@ -267,6 +308,7 @@ async def main(*, queries_only: bool, plan_path: Path | None) -> None:
         )
         async with sessions.begin() as session:
             await measure_queries(session, tenant.id, lot_id, plan_path)
+        await verify_refresh(sessions, tenant.id, lot_id)
         if not queries_only:
             await measure_http(database_url, tenant, owner_id, lot_id, category_id, secret)
     finally:

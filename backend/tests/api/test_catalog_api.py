@@ -691,9 +691,13 @@ def test_public_lots_paginates_and_accepts_empty_query(
             assert payload["total"] == 3
             assert len(payload["items"]) == 1
             seen.append(payload["items"][0]["id"])
+        beyond_last = client.get("/api/v1/public/lots", params={"limit": 1, "offset": 3})
 
     assert len(set(seen)) == 3
     assert seen == sorted(seen, reverse=True)
+    assert beyond_last.status_code == 200
+    assert beyond_last.json()["items"] == []
+    assert beyond_last.json()["total"] == 3
 
 
 def test_public_lots_rejects_nul_query_and_out_of_range_offset(
@@ -712,6 +716,7 @@ def test_public_lots_rejects_nul_query_and_out_of_range_offset(
 
 def test_public_lot_detail_and_hidden_lots(seeded_catalog: SeededCatalog) -> None:
     with client_for(seeded_catalog.domain_a) as client:
+        listed = client.get("/api/v1/public/lots")
         active = client.get(f"/api/v1/public/lots/{seeded_catalog.active_slug}")
         archived = client.get(f"/api/v1/public/lots/{seeded_catalog.archived_slug}")
         archived_category = client.get(
@@ -736,6 +741,22 @@ def test_public_lot_detail_and_hidden_lots(seeded_catalog: SeededCatalog) -> Non
     assert active.json()["id"] == str(seeded_catalog.lot_a)
     assert active.json()["is_bookable"] is True
     assert active.json()["currency"] == "RUB"
+    assert listed.status_code == 200
+    listed_items = {item["slug"]: item for item in listed.json()["items"]}
+    assert listed_items[seeded_catalog.unbookable_slug]["is_bookable"] is False
+    assert listed_items.keys().isdisjoint(
+        {
+            seeded_catalog.archived_slug,
+            seeded_catalog.archived_category_slug,
+            seeded_catalog.broken_slug,
+            seeded_catalog.tierless_slug,
+            seeded_catalog.mismatched_battery_slug,
+            seeded_catalog.empty_durations_slug,
+            seeded_catalog.empty_battery_type_slug,
+            seeded_catalog.bad_durations_slug,
+            seeded_catalog.growing_tiers_slug,
+        }
+    )
     assert archived.status_code == 404
     assert archived_category.status_code == 404
     assert unbookable.status_code == 404

@@ -26,6 +26,7 @@ ALLOWED_ACTIONS = frozenset(
         "lot.unblocked",
         "lot.status_changed",
         "verification.decided",
+        "verification.documents_purged",
         "rental.booked",
         "rental.cancelled",
         "battery_stock.created",
@@ -68,6 +69,7 @@ ACTION_METADATA_KEYS: dict[str, frozenset[str]] = {
     "lot.status_changed": frozenset({"old_status", "new_status"}),
     "ticket.status_changed": frozenset({"old_status", "new_status"}),
     "verification.decided": frozenset({"decision"}),
+    "verification.documents_purged": frozenset({"count"}),
     "rental.closed": frozenset({"lot_status"}),
 }
 METADATA_MAX_KEYS = 10
