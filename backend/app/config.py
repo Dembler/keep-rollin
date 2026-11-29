@@ -65,6 +65,8 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_auth_settings(self) -> "Settings":
         if self.app_env == "production":
+            if self.password_breach_check is False:
+                raise ValueError("PASSWORD_BREACH_CHECK cannot be disabled in production")
             if self.jwt_secret == DEFAULT_JWT_SECRET:
                 raise ValueError("JWT_SECRET must be configured in production")
             if len(set(self.jwt_secret)) < 12:

@@ -77,8 +77,20 @@ def test_production_accepts_contract_cookie_settings() -> None:
 
     assert settings.refresh_cookie_name == "__Host-rt"
     assert settings.refresh_cookie_secure is True
+    assert settings.use_password_breach_check
     assert "security_key" not in settings.model_dump()
     assert SECURITY_KEY not in repr(settings)
+
+
+def test_production_requires_password_breach_check() -> None:
+    with pytest.raises(ValidationError, match="PASSWORD_BREACH_CHECK"):
+        Settings(
+            _env_file=None,
+            app_env="production",
+            jwt_secret=JWT_SECRET,
+            security_key=SECURITY_KEY,
+            password_breach_check=False,
+        )
 
 
 def test_production_requires_high_entropy_base64_security_key() -> None:

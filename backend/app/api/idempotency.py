@@ -58,7 +58,7 @@ def _request_hash(secret: str, message: bytes) -> str:
     return hmac.digest(derive_key(secret, info="idempotency"), message, "sha256").hex()
 
 
-def get_idempotency(
+async def get_idempotency(
     request: Request, session: Annotated[AsyncSession, Depends(get_db_session)]
 ) -> RequestIdempotency:
     settings = cast(Settings, request.app.state.settings)

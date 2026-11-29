@@ -49,6 +49,7 @@ class JwtTokenService:
         tenant_id: UUID,
         role: UserRole,
         token_version: int,
+        session_id: UUID | None = None,
     ) -> str:
         now = datetime.now(UTC)
         payload = {
@@ -61,6 +62,8 @@ class JwtTokenService:
             "iat": now,
             "exp": now + timedelta(seconds=self._access_ttl_seconds),
         }
+        if session_id is not None:
+            payload["sid"] = str(session_id)
         return cast(str, jwt.encode(payload, self._secret, algorithm=self._algorithm))
 
     def create_mfa(
@@ -102,6 +105,7 @@ class JwtTokenService:
                 role=cast(UserRole, str(payload["role"])),
                 ver=int(payload["ver"]),
                 jti=str(payload["jti"]),
+                sid=UUID(str(payload["sid"])) if "sid" in payload else None,
             )
         except jwt.ExpiredSignatureError as exc:
             raise TokenExpiredError("Access token expired") from exc

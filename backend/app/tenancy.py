@@ -44,12 +44,21 @@ class DatabaseTenantResolver:
     async def resolve(self, candidate: TenantCandidate) -> UUID | None:
         async with self.session_factory() as session:
             configure_session(session, tenant_id=None, database_role=self.database_role)
-            result = await session.execute(
-                text("SELECT public.resolve_tenant(:host, :lookup_kind)"),
-                {"host": candidate.value, "lookup_kind": candidate.kind},
-            )
-            value = result.scalar_one_or_none()
-            return UUID(str(value)) if value is not None else None
+            return await self.bind_tenant(session, candidate)
+
+    async def bind_tenant(self, session: AsyncSession, candidate: TenantCandidate) -> UUID | None:
+        """Resolve and install the tenant context on the current transaction."""
+        value = await session.scalar(
+            text("""
+                SELECT set_config(
+                    'app.tenant_id',
+                    COALESCE(public.resolve_tenant(:host, :lookup_kind)::text, ''),
+                    true
+                )
+            """),
+            {"host": candidate.value, "lookup_kind": candidate.kind},
+        )
+        return UUID(value) if value else None
 
 
 def is_infra_path(path: str) -> bool:

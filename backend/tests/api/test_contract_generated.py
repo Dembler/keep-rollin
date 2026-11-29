@@ -66,6 +66,7 @@ GENERATED_PROBLEMS = {
 GENERATED_OPERATION_PROBLEMS = {
     ("/api/v1/admin/categories", "post", 409): "slug_taken",
     ("/api/v1/admin/settings", "patch", 409): "stale_version",
+    ("/api/v1/auth/password/change", "post", 401): "invalid_credentials",
     ("/api/v1/files", "post", 400): "validation_error",
     ("/api/v1/files", "post", 413): "payload_too_large",
 }
@@ -194,6 +195,7 @@ def test_generated_contract(
         elif path.startswith("/api/v1/me") or path in (
             "/api/v1/rentals",
             "/api/v1/auth/session",
+            "/api/v1/auth/password/change",
             "/api/v1/files",
         ):
             bearer = tokens["user"]

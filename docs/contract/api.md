@@ -40,6 +40,7 @@
 | `POST /auth/logout`              | все   | Отзыв сессии, очистка cookie |
 | `POST /auth/password/forgot`     | гость | Всегда 202 (без enumeration) |
 | `POST /auth/password/reset`      | гость | Токен + новый пароль; 204 |
+| `POST /auth/password/change`     | user+ | `current_password` и `new_password`, bearer и CSRF. При 204 отзываются все сеансы и ссылки восстановления, refresh-cookie очищается. |
 | `GET /auth/session`              | все   | user, tenant, role, `permissions[]`, `verification_status`, `offer_accepted`, `mfa_enabled` и `prefs_summary.push_enabled` |
 | `GET /me/push-subscriptions`     | user+ | Активные подписки владельца. Ответ содержит ID и SHA-256 endpoint без адреса и ключей |
 | `POST /me/push-subscriptions`    | user+ | Upsert по `endpoint` в формате браузера `{endpoint, expirationTime, keys:{p256dh,auth}}`. 409 при конфликте владельца или лимите 10 активных подписок |

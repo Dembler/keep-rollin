@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from starlette.types import ASGIApp
 
 from app.api.admin_analytics import router as admin_analytics_router
 from app.api.admin_audit import router as admin_audit_router
@@ -39,11 +40,18 @@ from app.db import create_engine, create_session_factory
 from app.errors import register_exception_handlers
 from app.logging import configure_logging
 from app.middleware import RequestContextMiddleware, TenantMiddleware
+from app.security_headers import SecurityHeadersMiddleware
 from app.tenancy import DatabaseTenantResolver, TenantResolver
 from src.application.services.rate_limit import SlidingWindowRateLimiter
 from src.domain.policies.password_policy import LOCAL_PASSWORD_POLICY, PasswordPolicy
 from src.infrastructure.security.pwned_passwords import PwnedPasswords
 from src.infrastructure.security.secret_box import CodeHasher, SecretBox
+
+
+class KeepRollinAPI(FastAPI):
+    def build_middleware_stack(self) -> ASGIApp:
+        # The Starlette error handler must also pass its responses through this policy.
+        return SecurityHeadersMiddleware(super().build_middleware_stack())
 
 
 def create_app(
@@ -83,7 +91,7 @@ def create_app(
             if engine is not None:
                 await engine.dispose()
 
-    application = FastAPI(
+    application = KeepRollinAPI(
         title=resolved_settings.app_name,
         version=resolved_settings.app_version,
         lifespan=lifespan,
@@ -94,7 +102,8 @@ def create_app(
     application.state.password_policy = (
         PasswordPolicy(
             PwnedPasswords(
-                timeout_seconds=resolved_settings.password_breach_timeout_seconds
+                timeout_seconds=resolved_settings.password_breach_timeout_seconds,
+                required=resolved_settings.app_env == "production",
             ).contains
         )
         if resolved_settings.use_password_breach_check

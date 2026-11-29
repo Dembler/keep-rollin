@@ -426,3 +426,56 @@ async def test_aggregates_refresh_atomically_on_rental_and_catalog_changes(seede
                 await session.scalars(text(f"SELECT DISTINCT tenant_id FROM {table}"))
             ).all()
             assert tenant_ids == [seeded.tenant_id]
+
+
+async def test_new_booking_counts_match_local_day_and_month(seeded: Seed) -> None:
+    # April starts at 22:00 UTC on March 31 in this tenant. These bookings
+    # contribute starts but no revenue or occupied time.
+    month = TimeRange(
+        datetime(2026, 3, 31, 22, tzinfo=UTC),
+        datetime(2026, 4, 30, 22, tzinfo=UTC),
+    )
+    async with seeded.sessions.begin() as session:
+        configure_session(session, tenant_id=seeded.tenant_id, database_role="keep_rollin_app")
+        repository = AnalyticsRepository(session)
+        initial = await repository.summary(month)
+        booking_ids = [
+            await add_rental(
+                session,
+                tenant_id=seeded.tenant_id,
+                lot_id=lot_id,
+                renter_id=seeded.renter_id,
+                status="booked",
+                price=500,
+                starts=hours,
+                ends=hours + 1,
+            )
+            for lot_id, hours in (
+                (seeded.first_lot, 71),
+                (seeded.first_lot, 73),
+                (seeded.second_lot, 71),
+            )
+        ]
+        await session.flush()
+        after = await repository.summary(month)
+        assert after.rentals_count == initial.rentals_count + 3
+        assert after.revenue_minor == initial.revenue_minor
+        assert after.utilization_pct == initial.utilization_pct
+
+        for table, predicate, expected in (
+            ("analytics_rental_day", "lot_id = :lot_id", 2),
+            ("analytics_rental_month", "lot_id = :lot_id", 2),
+            ("analytics_fleet_day", "CAST(:lot_id AS uuid) IS NOT NULL", 3),
+        ):
+            count = await session.scalar(
+                text(f"SELECT rentals_count FROM {table} WHERE day = '2026-04-01' AND {predicate}"),
+                {"lot_id": seeded.first_lot},
+            )
+            assert count == expected
+
+        await session.execute(
+            update(RentalRecord).where(RentalRecord.id == booking_ids[0]).values(status="active")
+        )
+        updated = await repository.summary(month)
+        assert updated.rentals_count == after.rentals_count
+        assert updated.revenue_minor == initial.revenue_minor + 500

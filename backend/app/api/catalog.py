@@ -86,31 +86,31 @@ def _available_period(
     )
 
 
-def get_category_repository(
+async def get_category_repository(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> CategoryRepository:
     return CategoryRepository(session)
 
 
-def get_lot_repository(
+async def get_lot_repository(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> LotRepository:
     return LotRepository(session)
 
 
-def get_list_categories_handler(
+async def get_list_categories_handler(
     repository: Annotated[CategoryRepository, Depends(get_category_repository)],
 ) -> ListCategoriesHandler:
     return ListCategoriesHandler(repository)
 
 
-def get_list_lots_handler(
+async def get_list_lots_handler(
     repository: Annotated[LotRepository, Depends(get_lot_repository)],
 ) -> ListLotsHandler:
     return ListLotsHandler(repository)
 
 
-def get_get_lot_handler(
+async def get_get_lot_handler(
     repository: Annotated[LotRepository, Depends(get_lot_repository)],
 ) -> GetLotHandler:
     return GetLotHandler(repository)

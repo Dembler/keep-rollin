@@ -4,7 +4,7 @@ from fastapi import HTTPException, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 
-def get_db_session(request: Request) -> AsyncSession:
+async def get_db_session(request: Request) -> AsyncSession:
     session = cast(AsyncSession | None, getattr(request.state, "db_session", None))
     if session is None:
         raise HTTPException(

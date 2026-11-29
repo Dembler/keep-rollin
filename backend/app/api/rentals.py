@@ -50,7 +50,7 @@ class CloseRentalRequest(BaseModel):
     lot_status: Literal["active", "maintenance"]
 
 
-def no_store(response: Response) -> None:
+async def no_store(response: Response) -> None:
     response.headers["Cache-Control"] = "no-store"
 
 

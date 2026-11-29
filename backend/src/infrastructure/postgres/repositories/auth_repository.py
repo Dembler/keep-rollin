@@ -49,6 +49,26 @@ class AuthRepository(IAuthRepository):
         record = result.scalar_one_or_none()
         return None if record is None else self._to_domain(record)
 
+    async def get_access_user(
+        self, user_id: UUID, session_id: UUID
+    ) -> tuple[UserAccount | None, bool]:
+        active_session = (
+            select(RefreshSessionRecord.id)
+            .where(
+                RefreshSessionRecord.id == session_id,
+                RefreshSessionRecord.tenant_id == User.tenant_id,
+                RefreshSessionRecord.user_id == User.id,
+                RefreshSessionRecord.revoked_at.is_(None),
+                RefreshSessionRecord.expires_at > func.now(),
+            )
+            .exists()
+        )
+        result = await self._session.execute(select(User, active_session).where(User.id == user_id))
+        row = result.one_or_none()
+        if row is None:
+            return None, False
+        return self._to_domain(row[0]), bool(row[1])
+
     async def get_by_email_for_update(self, email: str) -> UserAccount | None:
         result = await self._session.execute(
             select(User)
@@ -279,22 +299,12 @@ class AuthRepository(IAuthRepository):
             token_secret_enc=record.token_secret_enc,
         )
 
-    async def consume_password_reset(
+    async def consume_password_resets(
         self,
-        token_id: UUID,
-        *,
         user_id: UUID,
+        *,
         consumed_at: datetime,
     ) -> None:
-        await self._session.execute(
-            update(PasswordResetTokenRecord)
-            .where(
-                PasswordResetTokenRecord.id == token_id,
-                PasswordResetTokenRecord.user_id == user_id,
-                PasswordResetTokenRecord.consumed_at.is_(None),
-            )
-            .values(consumed_at=consumed_at)
-        )
         await self._session.execute(
             update(PasswordResetTokenRecord)
             .where(

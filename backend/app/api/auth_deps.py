@@ -36,7 +36,7 @@ def get_password_hasher() -> Argon2PasswordHasher:
     return Argon2PasswordHasher()
 
 
-def get_auth_service(
+async def get_auth_service(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> AuthService:
@@ -191,5 +191,15 @@ async def enforce_login_rate_limit(
     if retry_after is not None:
         raise _rate_limit_error(retry_after)
     retry_after = email_limiter.hit(f"{tenant_id}:{payload.email}")
+    if retry_after is not None:
+        raise _rate_limit_error(retry_after)
+
+
+async def enforce_password_change_rate_limit(
+    request: Request,
+    actor: Annotated[UserAccount, Depends(get_current_user)],
+) -> None:
+    limiter = cast(SlidingWindowRateLimiter, request.app.state.login_email_limiter)
+    retry_after = limiter.hit(f"{request.state.tenant_id}:{actor.email}")
     if retry_after is not None:
         raise _rate_limit_error(retry_after)

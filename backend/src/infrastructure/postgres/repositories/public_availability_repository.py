@@ -1,3 +1,5 @@
+from datetime import datetime
+from typing import cast
 from uuid import UUID
 
 from sqlalchemy import and_, func, select, true
@@ -7,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.application.repositories.i_public_availability_repository import (
     IPublicAvailabilityRepository,
 )
+from src.domain.value_objects.slug import Slug
 from src.domain.value_objects.time_range import TimeRange
 from src.infrastructure.postgres.models.lot_record import LotRecord
 from src.infrastructure.postgres.models.occupancy_record import OccupancyRecord
@@ -16,6 +19,40 @@ from src.infrastructure.postgres.repositories.lot_repository import bookable_lot
 class PublicAvailabilityRepository(IPublicAvailabilityRepository):
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def get_lot_periods(
+        self, *, slug: Slug, period: TimeRange
+    ) -> tuple[UUID, list[TimeRange]] | None:
+        interval = Range(period.start, period.end, bounds="[)")
+        statement = (
+            public_lot_query()
+            .with_only_columns(LotRecord.id, OccupancyRecord.period)
+            .outerjoin(
+                OccupancyRecord,
+                and_(
+                    OccupancyRecord.tenant_id == LotRecord.tenant_id,
+                    OccupancyRecord.lot_id == LotRecord.id,
+                    OccupancyRecord.status == "active",
+                    OccupancyRecord.period.overlaps(interval),
+                ),
+            )
+            .where(LotRecord.slug == slug.value)
+            .order_by(OccupancyRecord.period.asc(), OccupancyRecord.id.asc())
+        )
+        rows = (await self._session.execute(statement)).all()
+        if not rows:
+            return None
+        occupancies = []
+        for _, database_period in rows:
+            occupied = cast(Range[datetime] | None, database_period)
+            if occupied is None:
+                continue
+            start, end = occupied.lower, occupied.upper
+            if start is None or end is None:
+                start = max(start or period.start, period.start)
+                end = min(end or period.end, period.end)
+            occupancies.append(TimeRange(start=start, end=end))
+        return rows[0][0], occupancies
 
     async def get_occupancy_periods(
         self, *, period: TimeRange, category_id: UUID | None

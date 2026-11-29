@@ -5,7 +5,6 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.api.catalog import get_lot_repository
 from app.api.deps import get_db_session
 from app.api.public_period import MAX_AVAILABILITY_DAYS, parse_public_period
 from src.application.dtos.availability_dto import AvailabilityDTO, AvailabilitySummaryDTO
@@ -17,7 +16,6 @@ from src.application.handlers.availability.queries.summary import (
     GetAvailabilitySummaryHandler,
     GetAvailabilitySummaryQuery,
 )
-from src.infrastructure.postgres.repositories.lot_repository import LotRepository
 from src.infrastructure.postgres.repositories.occupancy_repository import OccupancyRepository
 from src.infrastructure.postgres.repositories.public_availability_repository import (
     PublicAvailabilityRepository,
@@ -26,20 +24,19 @@ from src.infrastructure.postgres.repositories.public_availability_repository imp
 router = APIRouter(prefix="/api/v1/public", tags=["public-availability"])
 
 
-def get_occupancy_repository(
+async def get_occupancy_repository(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> OccupancyRepository:
     return OccupancyRepository(session)
 
 
-def get_availability_handler(
-    lot_repository: Annotated[LotRepository, Depends(get_lot_repository)],
-    occupancy_repository: Annotated[OccupancyRepository, Depends(get_occupancy_repository)],
+async def get_availability_handler(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> GetLotAvailabilityHandler:
-    return GetLotAvailabilityHandler(lot_repository, occupancy_repository)
+    return GetLotAvailabilityHandler(PublicAvailabilityRepository(session))
 
 
-def get_availability_summary_handler(
+async def get_availability_summary_handler(
     session: Annotated[AsyncSession, Depends(get_db_session)],
 ) -> GetAvailabilitySummaryHandler:
     return GetAvailabilitySummaryHandler(PublicAvailabilityRepository(session))

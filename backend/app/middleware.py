@@ -14,6 +14,7 @@ from app.db import configure_session
 from app.errors import problem_response
 from app.tenancy import (
     REQUEST_ID_RE,
+    DatabaseTenantResolver,
     TenantResolver,
     is_infra_request,
     tenant_candidates,
@@ -135,13 +136,33 @@ class TenantMiddleware(BaseHTTPMiddleware):
         if not candidates:
             return problem_response(request, 404, "tenant_not_found")
 
+        settings = request.app.state.settings
+        session_factory = getattr(request.app.state, "session_factory", None)
+        session: AsyncSession | None = None
+        database_resolver = None
+        if (
+            type(resolver) is DatabaseTenantResolver
+            and resolver.session_factory is session_factory
+            and resolver.database_role == settings.database_role
+        ):
+            database_resolver = resolver
+            session = resolver.session_factory()
+            configure_session(session, tenant_id=None, database_role=settings.database_role)
+
         tenant_id = None
         try:
             for candidate in candidates:
-                tenant_id = await resolver.resolve(candidate)
+                if database_resolver is not None and session is not None:
+                    tenant_id = await database_resolver.bind_tenant(session, candidate)
+                else:
+                    tenant_id = await resolver.resolve(candidate)
                 if tenant_id is not None:
                     break
-        except Exception as exc:
+        except BaseException as exc:
+            if session is not None:
+                await rollback_and_close(session)
+            if not isinstance(exc, Exception):
+                raise
             error_logger.error(
                 "Tenant resolution failed",
                 extra={
@@ -152,14 +173,14 @@ class TenantMiddleware(BaseHTTPMiddleware):
             return problem_response(request, 503, "service_unavailable")
 
         if tenant_id is None:
+            if session is not None:
+                await rollback_and_close(session)
             return problem_response(request, 404, "tenant_not_found")
 
         request.state.tenant_id = tenant_id
-        settings = request.app.state.settings
-        session_factory = getattr(request.app.state, "session_factory", None)
-        session: AsyncSession | None = None
         if session_factory is not None:
-            session = session_factory()
+            if session is None:
+                session = session_factory()
             configure_session(
                 session,
                 tenant_id=tenant_id,

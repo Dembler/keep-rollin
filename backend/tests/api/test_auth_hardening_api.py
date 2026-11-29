@@ -764,6 +764,51 @@ def test_password_forgot_is_non_enumerating_and_reset_revokes_sessions(
         assert new_login["mfa_required"] is True
 
 
+def test_password_change_requires_current_password_and_revokes_credentials(
+    seeded: SeededHardening,
+) -> None:
+    path = "/api/v1/auth/password/change"
+    with client_for(seeded.domain_a) as client:
+        access = login_with_mfa(client, seeded.owner_email)["access_token"]
+        headers = {"Authorization": f"Bearer {access}"}
+        refresh = client.cookies.get("__Host-rt")
+        assert refresh is not None
+        recovery = client.post("/api/v1/auth/password/forgot", json={"email": seeded.owner_email})
+        assert recovery.status_code == 202
+        reset_token = _read_reset_token(seeded.tenant_a, seeded.owner_id)
+        body = {"current_password": PASSWORD, "new_password": NEW_PASSWORD}
+
+        assert client.post(path, json=body).status_code == 401
+        wrong = client.post(path, headers=headers, json=body | {"current_password": "not-right"})
+        assert wrong.status_code == 401
+        assert wrong.json()["code"] == "invalid_credentials"
+        leaked = client.post(path, headers=headers, json=body | {"new_password": "password123"})
+        assert leaked.status_code == 422
+        assert "new_password" in leaked.json()["fields"]
+
+        changed = client.post(path, headers=headers, json=body)
+        assert changed.status_code == 204
+        assert changed.headers["Cache-Control"] == "no-store"
+        assert client.cookies.get("__Host-rt") is None
+        assert client.get("/api/v1/auth/session", headers=headers).status_code == 401
+        assert (
+            client.post("/api/v1/auth/refresh", cookies={"__Host-rt": refresh}).status_code == 401
+        )
+        assert (
+            client.post(
+                "/api/v1/auth/password/reset", json={"token": reset_token, "password": PASSWORD}
+            ).status_code
+            == 401
+        )
+        assert (
+            client.post(
+                "/api/v1/auth/login", json={"email": seeded.owner_email, "password": PASSWORD}
+            ).status_code
+            == 401
+        )
+        assert _login(client, seeded.owner_email, NEW_PASSWORD)["mfa_required"] is True
+
+
 def test_concurrent_reset_token_has_one_winner(seeded: SeededHardening) -> None:
     with client_for(seeded.domain_a) as client:
         client.post(

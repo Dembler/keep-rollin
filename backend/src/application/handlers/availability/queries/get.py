@@ -6,9 +6,9 @@ from src.application.dtos.availability_dto import (
     FreeWindowDTO,
 )
 from src.application.handlers.i_handler import IHandler
-from src.application.repositories.i_lot_repository import ILotRepository
-from src.application.repositories.i_occupancy_repository import IOccupancyRepository
-from src.domain.entities.occupancy import Occupancy
+from src.application.repositories.i_public_availability_repository import (
+    IPublicAvailabilityRepository,
+)
 from src.domain.exceptions import InvalidSlugError
 from src.domain.value_objects.slug import Slug
 from src.domain.value_objects.time_range import TimeRange
@@ -21,13 +21,8 @@ class GetLotAvailabilityQuery:
 
 
 class GetLotAvailabilityHandler(IHandler[GetLotAvailabilityQuery, AvailabilityDTO | None]):
-    def __init__(
-        self,
-        lot_repository: ILotRepository,
-        occupancy_repository: IOccupancyRepository,
-    ) -> None:
-        self._lot_repository = lot_repository
-        self._occupancy_repository = occupancy_repository
+    def __init__(self, repository: IPublicAvailabilityRepository) -> None:
+        self._repository = repository
 
     async def handle(self, request: GetLotAvailabilityQuery) -> AvailabilityDTO | None:
         try:
@@ -35,24 +30,21 @@ class GetLotAvailabilityHandler(IHandler[GetLotAvailabilityQuery, AvailabilityDT
         except InvalidSlugError:
             return None
 
-        lot = await self._lot_repository.get_active_by_slug(slug)
-        if lot is None:
+        result = await self._repository.get_lot_periods(slug=slug, period=request.period)
+        if result is None:
             return None
 
-        occupancies = await self._occupancy_repository.list_active(
-            lot_id=lot.id,
-            period=request.period,
-        )
+        lot_id, occupancies = result
         busy = [
             BusyIntervalDTO(
-                start=occupancy.period.start,
-                end=occupancy.period.end,
+                start=occupancy.start,
+                end=occupancy.end,
                 kind="busy",
             )
             for occupancy in occupancies
         ]
         return AvailabilityDTO.build(
-            lot_id=lot.id,
+            lot_id=lot_id,
             from_=request.period.start,
             to=request.period.end,
             busy=busy,
@@ -60,17 +52,17 @@ class GetLotAvailabilityHandler(IHandler[GetLotAvailabilityQuery, AvailabilityDT
         )
 
     @staticmethod
-    def _next_free(period: TimeRange, occupancies: list[Occupancy]) -> FreeWindowDTO | None:
+    def _next_free(period: TimeRange, occupancies: list[TimeRange]) -> FreeWindowDTO | None:
         cursor = period.start
-        for occupancy in sorted(occupancies, key=lambda item: item.period.start):
-            if occupancy.period.end <= cursor:
+        for occupancy in sorted(occupancies, key=lambda item: item.start):
+            if occupancy.end <= cursor:
                 continue
-            if occupancy.period.start > cursor:
-                end = min(occupancy.period.start, period.end)
+            if occupancy.start > cursor:
+                end = min(occupancy.start, period.end)
                 if cursor < end:
                     return FreeWindowDTO(start=cursor, end=end)
-            if occupancy.period.end > cursor:
-                cursor = occupancy.period.end
+            if occupancy.end > cursor:
+                cursor = occupancy.end
             if cursor >= period.end:
                 return None
         if cursor < period.end:

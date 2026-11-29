@@ -150,6 +150,18 @@ class PasswordResetRequest(BaseModel):
         return value
 
 
+class PasswordChangeRequest(BaseModel):
+    current_password: str = Field(min_length=8, max_length=128, repr=False)
+    new_password: str = Field(min_length=8, max_length=128, repr=False)
+
+    @field_validator("current_password", "new_password")
+    @classmethod
+    def reject_nul(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("NUL characters are not allowed")
+        return value
+
+
 class MessageResponse(BaseModel):
     message: str
 

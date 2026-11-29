@@ -55,6 +55,12 @@ class IAuthRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
+    async def get_access_user(
+        self, user_id: UUID, session_id: UUID
+    ) -> tuple[UserAccount | None, bool]:
+        raise NotImplementedError
+
+    @abstractmethod
     async def get_by_email_for_update(self, email: str) -> UserAccount | None:
         raise NotImplementedError
 
@@ -151,11 +157,10 @@ class IAuthRepository(ABC):
         raise NotImplementedError
 
     @abstractmethod
-    async def consume_password_reset(
+    async def consume_password_resets(
         self,
-        token_id: UUID,
-        *,
         user_id: UUID,
+        *,
         consumed_at: datetime,
     ) -> None:
         raise NotImplementedError

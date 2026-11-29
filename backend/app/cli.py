@@ -16,6 +16,7 @@ from src.application.services.provisioning import (
     ProvisionTenantService,
 )
 from src.application.services.uploads import StorageUnavailableError
+from src.domain.entities.user_account import AuthBusyError
 from src.domain.policies.password_policy import LOCAL_PASSWORD_POLICY, PasswordPolicy
 from src.infrastructure.postgres.models.audit_log_record import AuditLogRecord
 from src.infrastructure.postgres.repositories.audit_repository import AuditRepository
@@ -60,7 +61,10 @@ async def _provision_tenant(args: argparse.Namespace) -> int:
     factory = create_session_factory(engine)
     policy = (
         PasswordPolicy(
-            PwnedPasswords(timeout_seconds=settings.password_breach_timeout_seconds).contains
+            PwnedPasswords(
+                timeout_seconds=settings.password_breach_timeout_seconds,
+                required=settings.app_env == "production",
+            ).contains
         )
         if settings.use_password_breach_check
         else LOCAL_PASSWORD_POLICY
@@ -208,6 +212,9 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     except StorageUnavailableError:
         print("object storage unavailable", file=sys.stderr)
+        return 1
+    except AuthBusyError:
+        print("password verification temporarily unavailable", file=sys.stderr)
         return 1
     except Exception as exc:
         # Unexpected database/driver errors may embed parameters or DSNs.

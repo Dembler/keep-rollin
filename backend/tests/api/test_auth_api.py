@@ -556,16 +556,56 @@ def test_replay_of_previous_generation_revokes_concurrent_rotation(seeded: Seede
 
 def test_logout_revokes_current_logical_session(seeded: SeededAuth) -> None:
     with client_for(seeded.domain_a) as client:
-        _login(client, seeded.owner_email)
+        access = _login(client, seeded.owner_email)["access_token"]
         cookie = client.cookies.get("__Host-rt")
         assert cookie is not None
         logout = client.post("/api/v1/auth/logout")
         assert logout.status_code == 204
+        session = client.get("/api/v1/auth/session", headers={"Authorization": f"Bearer {access}"})
+        assert session.status_code == 401
+        assert session.json()["code"] == "token_invalid"
         refresh = client.post(
             "/api/v1/auth/refresh",
             cookies={"__Host-rt": cookie},
         )
     assert refresh.status_code == 401
+
+
+def test_access_rotation_preserves_another_browser_session(seeded: SeededAuth) -> None:
+    first_email = f"rotation-{uuid4().hex[:12]}@example.com"
+    with client_for(seeded.domain_a) as first, client_for(seeded.domain_a) as second:
+        first_login = first.post(
+            "/api/v1/auth/register",
+            json={"email": first_email, "password": PASSWORD},
+        )
+        second_login = second.post(
+            "/api/v1/auth/login",
+            json={"email": first_email, "password": PASSWORD},
+        )
+        assert first_login.status_code == 201
+        assert second_login.status_code == 200
+        rotation = first.post("/api/v1/auth/refresh")
+        assert rotation.status_code == 200
+
+        for client, issued, expected in (
+            (first, first_login, 401),
+            (first, rotation, 200),
+            (second, second_login, 200),
+        ):
+            session = client.get(
+                "/api/v1/auth/session",
+                headers={"Authorization": f"Bearer {issued.json()['access_token']}"},
+            )
+            assert session.status_code == expected
+
+        assert first.post("/api/v1/auth/logout").status_code == 204
+        assert (
+            second.get(
+                "/api/v1/auth/session",
+                headers={"Authorization": f"Bearer {second_login.json()['access_token']}"},
+            ).status_code
+            == 200
+        )
 
 
 def test_logout_with_stale_generation_revokes_active_session(seeded: SeededAuth) -> None:

@@ -97,6 +97,20 @@ async def test_timeout_leaves_local_policy_available(
     release.set()
 
 
+async def test_required_lookup_rejects_unverified_password_on_bad_response(
+    range_api: RangeFixture,
+) -> None:
+    state, _, _, _ = range_api
+    lookup = PwnedPasswords(timeout_seconds=1, required=True)
+    for status, body in [(200, "malformed"), (302, ""), (429, "")]:
+        state.update(status=str(status), body=body)
+        with pytest.raises(AuthBusyError, match="verification is unavailable"):
+            await lookup.contains(SYNTHETIC_PASSWORD)
+
+    state.update(status="200", body=f"{DIGEST[5:]}:0")
+    assert not await lookup.contains(SYNTHETIC_PASSWORD)
+
+
 def test_breach_check_is_configurable_in_local_fixtures() -> None:
     assert not Settings(_env_file=None, app_env="test").use_password_breach_check
     assert Settings(

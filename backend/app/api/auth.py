@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.auth_deps import (
     enforce_login_rate_limit,
+    enforce_password_change_rate_limit,
     get_auth_service,
     get_current_user,
     verify_csrf,
@@ -19,6 +20,7 @@ from src.application.dtos.auth_dto import (
     MfaConfirmResponse,
     MfaSetupResponse,
     MfaTokenRequest,
+    PasswordChangeRequest,
     PasswordForgotRequest,
     PasswordResetRequest,
     RegisterRequest,
@@ -314,6 +316,45 @@ async def reset_password(
         raise _error(exc) from exc
     response = Response(status_code=status.HTTP_204_NO_CONTENT)
     response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@router.post(
+    "/password/change",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(verify_csrf), Depends(enforce_password_change_rate_limit)],
+    responses={
+        401: {"description": "Invalid session or current password"},
+        422: {"description": "Invalid or compromised new password"},
+        429: {"description": "Too many password verification attempts"},
+        503: {"description": "Password verification is temporarily unavailable"},
+    },
+)
+async def change_password(
+    payload: PasswordChangeRequest,
+    request: Request,
+    actor: Annotated[UserAccount, Depends(get_current_user)],
+    service: Annotated[AuthService, Depends(get_auth_service)],
+) -> Response:
+    try:
+        await service.change_password(
+            actor=actor,
+            current_password=payload.current_password,
+            new_password=payload.new_password,
+        )
+    except PasswordCompromisedError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "validation_error",
+                "fields": {"new_password": "password appears in a compromised-password list"},
+            },
+        ) from exc
+    except (AuthBusyError, InvalidCredentialsError) as exc:
+        raise _error(exc) from exc
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.headers["Cache-Control"] = "no-store"
+    _clear_refresh_cookie(response, request)
     return response
 
 

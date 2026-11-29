@@ -52,6 +52,7 @@ class AccessClaims:
     role: UserRole
     ver: int
     jti: str
+    sid: UUID | None = None
 
 
 class MfaClaims(Protocol):
@@ -84,6 +85,7 @@ class TokenService(Protocol):
         tenant_id: UUID,
         role: UserRole,
         token_version: int,
+        session_id: UUID,
     ) -> str: ...
 
     def decode_access(self, token: str) -> AccessClaims: ...
@@ -434,6 +436,7 @@ class AuthService:
                 tenant_id=self._tenant_id,
                 role=user.role,
                 token_version=user.token_version,
+                session_id=new_session_id,
             ),
             refresh_token=new_token,
             expires_in=self._token_service.expires_in,
@@ -460,9 +463,16 @@ class AuthService:
     async def authenticate_access(self, *, access_token: str) -> UserAccount:
         claims = self._token_service.decode_access(access_token)
         self._check_tenant(claims.tnt)
-        user = await self._repository.get_by_id(claims.sub)
+        if claims.sid is None:
+            # Access tokens issued before session binding expire at their original TTL.
+            user = await self._repository.get_by_id(claims.sub)
+            active_session = True
+        else:
+            user, active_session = await self._repository.get_access_user(claims.sub, claims.sid)
         if user is None or not user.is_active:
             raise InactiveUserError("User is inactive")
+        if not active_session:
+            raise InvalidTokenError("Access session is no longer active")
         if user.token_version != claims.ver:
             raise InvalidTokenError("Access token version is stale")
         if user.role in STAFF_ROLES:
@@ -550,16 +560,43 @@ class AuthService:
             lambda: self._password_hasher.hash(password),
             timeout_seconds=self._password_work_timeout_seconds,
         )
+        await self._replace_password(user, password_hash, now)
+
+    async def change_password(
+        self, *, actor: UserAccount, current_password: str, new_password: str
+    ) -> None:
+        original_hash = actor.password_hash
+        if original_hash is None:
+            raise InvalidCredentialsError("Current password is invalid")
+        await self._repository.commit()
+        valid = await run_password_work(
+            lambda: self._password_hasher.verify(original_hash, current_password),
+            timeout_seconds=self._password_work_timeout_seconds,
+        )
+        if not valid:
+            raise InvalidCredentialsError("Current password is invalid")
+        await self.password_policy.check(new_password)
+        updated_hash = await run_password_work(
+            lambda: self._password_hasher.hash(new_password),
+            timeout_seconds=self._password_work_timeout_seconds,
+        )
+        user = await self._repository.get_by_id_for_update(actor.id)
+        if (
+            user is None
+            or not user.is_active
+            or user.token_version != actor.token_version
+            or user.password_hash != original_hash
+        ):
+            raise InvalidCredentialsError("Current password is invalid")
+        await self._replace_password(user, updated_hash, datetime.now(UTC))
+
+    async def _replace_password(self, user: UserAccount, password_hash: str, now: datetime) -> None:
         await self._repository.update_password(
             user.id,
             password_hash=password_hash,
             token_version=user.token_version + 1,
         )
-        await self._repository.consume_password_reset(
-            reset.id,
-            user_id=user.id,
-            consumed_at=now,
-        )
+        await self._repository.consume_password_resets(user.id, consumed_at=now)
         await self._repository.revoke_all_sessions(user.id, revoked_at=now)
 
     async def _create_mfa_challenge(
@@ -664,7 +701,7 @@ class AuthService:
     ) -> IssuedTokens:
         now = datetime.now(UTC)
         refresh_token = secrets.token_urlsafe(48)
-        await self._repository.create_refresh_session(
+        session_id = await self._repository.create_refresh_session(
             user_id=user.id,
             token_hash=hash_refresh_token(refresh_token),
             family_id=uuid4(),
@@ -678,6 +715,7 @@ class AuthService:
                 tenant_id=self._tenant_id,
                 role=user.role,
                 token_version=user.token_version,
+                session_id=session_id,
             ),
             refresh_token=refresh_token,
             expires_in=self._token_service.expires_in,

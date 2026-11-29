@@ -21,9 +21,16 @@ LOOKUP_UNAVAILABLE = Counter(
 
 
 class PwnedPasswords:
-    def __init__(self, *, timeout_seconds: float) -> None:
+    def __init__(self, *, timeout_seconds: float, required: bool = False) -> None:
         self._timeout = ClientTimeout(total=timeout_seconds)
         self._slots = asyncio.Semaphore(4)
+        self._required = required
+
+    def _unavailable(self, reason: str) -> bool:
+        LOOKUP_UNAVAILABLE.labels(reason).inc()
+        if self._required:
+            raise AuthBusyError("password breach verification is unavailable")
+        return False
 
     async def contains(self, password: str) -> bool:
         try:
@@ -50,28 +57,23 @@ class PwnedPasswords:
                 ) as response,
             ):
                 if response.status != 200:
-                    LOOKUP_UNAVAILABLE.labels("unavailable").inc()
-                    return False
+                    return self._unavailable("unavailable")
                 body = bytearray()
                 async for chunk in response.content.iter_chunked(16 * 1024):
                     body.extend(chunk)
                     if len(body) > MAX_RESPONSE_BYTES:
-                        LOOKUP_UNAVAILABLE.labels("invalid_response").inc()
-                        return False
+                        return self._unavailable("invalid_response")
         except (ClientError, TimeoutError):
-            LOOKUP_UNAVAILABLE.labels("unavailable").inc()
-            return False
+            return self._unavailable("unavailable")
 
         found = False
         entries = bytes(body).splitlines()
         if not entries:
-            LOOKUP_UNAVAILABLE.labels("invalid_response").inc()
-            return False
+            return self._unavailable("invalid_response")
         for entry in entries:
             match = RANGE_ENTRY.fullmatch(entry)
             if match is None:
-                LOOKUP_UNAVAILABLE.labels("invalid_response").inc()
-                return False
+                return self._unavailable("invalid_response")
             if match[1] == suffix and int(match[2]) > 0:
                 found = True
         return found
