@@ -224,6 +224,7 @@ class AuthService:
         *,
         email: str,
         password: str,
+        previous_refresh_token: str | None = None,
         user_agent: str | None = None,
         ip: str | None = None,
     ) -> IssuedTokens | MfaChallenge:
@@ -257,6 +258,7 @@ class AuthService:
             state = await self._repository.get_mfa_state(user.id)
             purpose: MfaPurpose = "login" if state and state.enabled else "enroll"
             return await self._create_mfa_challenge(user, purpose=purpose)
+        await self._retire_browser_session(user.id, previous_refresh_token)
         return await self._issue(user, user_agent=user_agent, ip=ip)
 
     async def setup_mfa(self, *, mfa_token: str) -> MfaSetup:
@@ -344,6 +346,7 @@ class AuthService:
         *,
         mfa_token: str,
         code: str,
+        previous_refresh_token: str | None = None,
         user_agent: str | None = None,
         ip: str | None = None,
     ) -> IssuedTokens:
@@ -378,7 +381,18 @@ class AuthService:
         refreshed = await self._repository.get_by_id(user.id)
         if refreshed is None:
             raise InvalidMfaChallengeError("User is no longer available")
+        await self._retire_browser_session(refreshed.id, previous_refresh_token)
         return await self._issue(refreshed, user_agent=user_agent, ip=ip)
+
+    async def _retire_browser_session(self, user_id: UUID, refresh_token: str | None) -> None:
+        if not refresh_token:
+            return
+        session = await self._repository.get_refresh_session(hash_refresh_token(refresh_token))
+        if session is None or session.user_id != user_id:
+            return
+        # Refresh rotates within this family, so also retire any successor of the cookie.
+        await self._repository.lock_family(session.family_id)
+        await self._repository.revoke_family(session.family_id, revoked_at=datetime.now(UTC))
 
     async def refresh(
         self,

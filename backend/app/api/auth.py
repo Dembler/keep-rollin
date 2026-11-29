@@ -206,6 +206,9 @@ async def login(
         result = await service.login(
             email=payload.email,
             password=payload.password,
+            previous_refresh_token=request.cookies.get(
+                request.app.state.settings.refresh_cookie_name
+            ),
             user_agent=request.headers.get("user-agent"),
             ip=request.client.host if request.client else None,
         )
@@ -273,6 +276,9 @@ async def verify_mfa(
         tokens = await service.verify_mfa(
             mfa_token=payload.mfa_token,
             code=payload.code,
+            previous_refresh_token=request.cookies.get(
+                request.app.state.settings.refresh_cookie_name
+            ),
             user_agent=request.headers.get("user-agent"),
             ip=request.client.host if request.client else None,
         )

@@ -544,6 +544,111 @@ def test_staff_verify_with_totp_recovery_and_replay_protection(
         assert reused_code.json()["code"] == "invalid_mfa_code"
 
 
+def test_relogin_retires_previous_browser_family_only(seeded: SeededHardening) -> None:
+    with (
+        client_for(seeded.domain_a) as first,
+        client_for(seeded.domain_a) as second,
+        client_for(seeded.domain_a) as stale,
+    ):
+        old_access = _login(first, seeded.user_email)["access_token"]
+        old_cookie = first.cookies["__Host-rt"]
+        other_access = _login(second, seeded.user_email)["access_token"]
+        failed = first.post(
+            "/api/v1/auth/login",
+            json={"email": seeded.user_email, "password": "wrong-password"},
+        )
+        assert failed.status_code == 401
+        assert first.cookies["__Host-rt"] == old_cookie
+        assert (
+            first.get(
+                "/api/v1/auth/session", headers={"Authorization": f"Bearer {old_access}"}
+            ).status_code
+            == 200
+        )
+
+        rotated = first.post("/api/v1/auth/refresh")
+        assert rotated.status_code == 200
+        successor_access = rotated.json()["access_token"]
+        successor_cookie = first.cookies["__Host-rt"]
+
+        # An earlier cookie may arrive if a refresh completed in another tab.
+        stale.cookies.set("__Host-rt", old_cookie, domain=seeded.domain_a)
+        signed_in = _login(stale, seeded.user_email)["access_token"]
+        assert stale.cookies["__Host-rt"] not in {old_cookie, successor_cookie}
+        assert (
+            first.get(
+                "/api/v1/auth/session", headers={"Authorization": f"Bearer {successor_access}"}
+            ).status_code
+            == 401
+        )
+        assert first.post("/api/v1/auth/refresh").status_code == 401
+        first.cookies.set("__Host-rt", old_cookie, domain=seeded.domain_a)
+        assert first.post("/api/v1/auth/refresh").status_code == 401
+        assert (
+            stale.get(
+                "/api/v1/auth/session", headers={"Authorization": f"Bearer {signed_in}"}
+            ).status_code
+            == 200
+        )
+        assert stale.post("/api/v1/auth/refresh").status_code == 200
+        assert (
+            second.get(
+                "/api/v1/auth/session", headers={"Authorization": f"Bearer {other_access}"}
+            ).status_code
+            == 200
+        )
+        assert second.post("/api/v1/auth/refresh").status_code == 200
+
+
+def test_staff_relogin_retires_family_only_after_mfa(seeded: SeededHardening) -> None:
+    with client_for(seeded.domain_a) as client:
+        email = seeded.unenrolled_owner_email
+        recovery_codes = _enroll_recovery_codes(client, email)
+        prior = client.post("/api/v1/auth/refresh")
+        assert prior.status_code == 200
+        previous_headers = {"Authorization": f"Bearer {prior.json()['access_token']}"}
+        previous_cookie = client.cookies["__Host-rt"]
+        challenge = _login(client, email)["mfa_token"]
+        bad_mfa = client.post(
+            "/api/v1/auth/mfa/verify",
+            json={"mfa_token": challenge, "code": "invalid"},
+        )
+        assert bad_mfa.status_code == 401
+        assert client.cookies["__Host-rt"] == previous_cookie
+        assert client.get("/api/v1/auth/session", headers=previous_headers).status_code == 200
+
+        signed_in = client.post(
+            "/api/v1/auth/mfa/verify",
+            json={"mfa_token": challenge, "code": recovery_codes[0]},
+        )
+        assert signed_in.status_code == 200
+        assert client.cookies["__Host-rt"] != previous_cookie
+        assert client.get("/api/v1/auth/session", headers=previous_headers).status_code == 401
+        new_headers = {"Authorization": f"Bearer {signed_in.json()['access_token']}"}
+        assert client.get("/api/v1/auth/session", headers=new_headers).status_code == 200
+        with client_for(seeded.domain_a) as stale:
+            stale.cookies.set("__Host-rt", previous_cookie, domain=seeded.domain_a)
+            assert stale.post("/api/v1/auth/refresh").status_code == 401
+        assert client.post("/api/v1/auth/refresh").status_code == 200
+
+
+def test_login_as_another_account_preserves_previous_account(seeded: SeededHardening) -> None:
+    with client_for(seeded.domain_a) as browser, client_for(seeded.domain_a) as other:
+        rider = _login(browser, seeded.user_email)
+        other.cookies.set("__Host-rt", browser.cookies["__Host-rt"], domain=seeded.domain_a)
+
+        admin = login_with_mfa(browser, seeded.admin_email)
+
+        assert admin["role"] == "admin"
+        assert (
+            other.get(
+                "/api/v1/auth/session", headers={"Authorization": f"Bearer {rider['access_token']}"}
+            ).status_code
+            == 200
+        )
+        assert other.post("/api/v1/auth/refresh").status_code == 200
+
+
 def _enroll_recovery_codes(
     client: TestClient,
     email: str,

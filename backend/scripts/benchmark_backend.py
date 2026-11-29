@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import socket
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,8 @@ from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import uvicorn
+from aiohttp import ClientError, ClientSession, ClientTimeout
+from pydantic import ValidationError
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -20,6 +23,8 @@ from app.config import Settings
 from app.db import configure_session, create_engine, create_session_factory
 from app.main import create_app
 from app.models import Tenant, User
+from src.application.dtos.auth_dto import LoginResponse
+from src.domain.entities.user_account import InvalidTokenError
 from src.infrastructure.postgres.models.audit_log_record import AuditLogRecord
 from src.infrastructure.postgres.models.category_record import CategoryRecord
 from src.infrastructure.postgres.models.lot_price_tier_record import LotPriceTierRecord
@@ -27,11 +32,14 @@ from src.infrastructure.postgres.models.lot_record import LotRecord
 from src.infrastructure.postgres.models.lot_variant_record import LotVariantRecord
 from src.infrastructure.postgres.models.rental_record import RentalRecord
 from src.infrastructure.postgres.repositories.offer_repository import OfferRepository
+from src.infrastructure.security.password_hasher import Argon2PasswordHasher
 from src.infrastructure.security.token_service import JwtTokenService
+
+RENTER_EMAIL = "renter@benchmark.test"
 
 
 async def seed(
-    session: AsyncSession, tenant: Tenant, renter: UUID, count: int
+    session: AsyncSession, tenant: Tenant, renter: UUID, password_hash: str, count: int
 ) -> list[dict[str, str]]:
     category = CategoryRecord(id=uuid4(), tenant_id=tenant.id, name="Benchmark", slug="bench")
     session.add(tenant)
@@ -42,8 +50,9 @@ async def seed(
             User(
                 id=renter,
                 tenant_id=tenant.id,
-                email="renter@benchmark.test",
+                email=RENTER_EMAIL,
                 name="Synthetic renter",
+                password_hash=password_hash,
                 verification_status="approved",
             ),
         ]
@@ -90,19 +99,57 @@ async def seed(
     return result
 
 
+async def login_renter(
+    port: int, domain: str, tenant_id: UUID, renter: UUID, password: str, settings: Settings
+) -> str:
+    headers = {"Host": domain, "Origin": f"http://{domain}", "Sec-Fetch-Site": "same-origin"}
+    async with ClientSession(timeout=ClientTimeout(total=10), trust_env=False) as client:
+        try:
+            async with client.post(
+                f"http://127.0.0.1:{port}/api/v1/auth/login",
+                headers=headers,
+                json={"email": RENTER_EMAIL, "password": password},
+                allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise SystemExit(f"Benchmark renter login returned HTTP {response.status}")
+                result = LoginResponse.model_validate_json(await response.read())
+        except (ClientError, TimeoutError, ValidationError):
+            raise SystemExit("Benchmark renter login failed") from None
+
+    token = result.access_token
+    if token is None:
+        raise SystemExit("Benchmark renter login did not issue an access token")
+    try:
+        claims = JwtTokenService(secret=settings.jwt_secret).decode_access(token)
+    except InvalidTokenError:
+        raise SystemExit("Benchmark renter login issued an invalid access token") from None
+    if claims.sid is None or (claims.sub, claims.tnt, claims.role) != (renter, tenant_id, "user"):
+        raise SystemExit("Benchmark renter login did not issue a session-bound renter token")
+    return token
+
+
 async def run_k6(binary: str, output: Path, port: int, fixture: dict[str, object]) -> int:
     with TemporaryDirectory(prefix="keep-rollin-benchmark-") as temp:
-        path = Path(temp) / "fixture.json"
-        path.write_text(
+        fixture_path = Path(temp) / "fixture.json"
+        fixture_path.write_text(
             json.dumps(fixture | {"base": f"http://127.0.0.1:{port}"}), encoding="utf-8"
         )
+        # An HTTP debug setting in the local k6 configuration could log the bearer token.
+        config_path = Path(temp) / "config.json"
+        config_path.write_text("{}", encoding="utf-8")
+        benchmark_env = os.environ.copy()
+        benchmark_env.pop("K6_HTTP_DEBUG", None)
+        benchmark_env["KEEP_ROLLIN_BENCHMARK_FIXTURE"] = str(fixture_path)
         process = await asyncio.create_subprocess_exec(
             binary,
             "run",
+            "--config",
+            str(config_path),
             "--summary-export",
             str(output),
             str(Path(__file__).with_suffix(".js")),
-            env=os.environ | {"KEEP_ROLLIN_BENCHMARK_FIXTURE": str(path)},
+            env=benchmark_env,
         )
         try:
             return await process.wait()
@@ -128,15 +175,13 @@ async def benchmark(binary: str, count: int, output: Path) -> None:
     engine = create_engine(dsn)
     sessions = create_session_factory(engine)
     start = datetime.now(UTC).replace(minute=0, second=0, microsecond=0) + timedelta(days=3)
+    password = secrets.token_urlsafe(32)
+    password_hash = Argon2PasswordHasher().hash(password)
     try:
         async with sessions.begin() as session:
-            lots = await seed(session, tenant, renter, count)
-        token = JwtTokenService(secret=settings.jwt_secret).create_access(
-            user_id=renter, tenant_id=tenant_id, role="user", token_version=1
-        )
+            lots = await seed(session, tenant, renter, password_hash, count)
         fixture: dict[str, object] = {
             "domain": tenant.domain,
-            "token": token,
             "lots": lots,
             "start": start.isoformat(),
             "end": (start + timedelta(hours=1)).isoformat(),
@@ -156,6 +201,9 @@ async def benchmark(binary: str, count: int, output: Path) -> None:
                         if task.done():
                             raise RuntimeError("Uvicorn did not start")
                         await asyncio.sleep(0.05)
+                fixture["token"] = await login_renter(
+                    port, tenant.domain, tenant_id, renter, password, settings
+                )
                 code = await run_k6(binary, output, port, fixture)
             finally:
                 server.should_exit = True
